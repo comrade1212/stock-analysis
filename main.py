@@ -62,6 +62,30 @@ def today_kst_str() -> str:
     return now_kst().strftime("%Y%m%d")
 
 
+# 장중에 받은 '오늘' 일봉·수급은 진행 중인 잠정치다. 이 시각(KST) 이후에만 오늘 행을
+# 확정값으로 보고 parquet 에 저장한다 (정규장 15:30 마감, 시간외 단일가 18:00 종료).
+# 그 전의 오늘 행은 화면에만 보여 주고 저장하지 않는다.
+CONFIRM_TIME = os.environ.get("CONFIRM_TIME", "18:00")
+
+
+def _parse_hm(value: str, default: tuple[int, int]) -> tuple[int, int]:
+    try:
+        hh, mm = value.split(":")
+        return int(hh), int(mm)
+    except Exception:
+        return default
+
+
+def confirmed_until(now: datetime | None = None) -> pd.Timestamp:
+    """이 날짜(포함)까지의 일봉·수급을 확정값으로 본다 (KST).
+    오늘은 CONFIRM_TIME 이후에만 확정이고, 그 전에는 어제까지만 확정이다."""
+    now = now or now_kst()
+    today = pd.Timestamp(now.date())
+    if (now.hour, now.minute) >= _parse_hm(CONFIRM_TIME, (18, 0)):
+        return today
+    return today - timedelta(days=1)
+
+
 # ─────────────────────────────────────────────
 # KRX(pykrx) 호출 보호
 # KRX는 해외 데이터센터 IP를 차단하는 경우가 많아, pykrx 호출이 응답 없이
@@ -209,17 +233,61 @@ def _atomic_parquet(df: pd.DataFrame, path: Path):
     df.to_parquet(tmp)
     os.replace(tmp, path)
 
-def save_price(ticker: str, df: pd.DataFrame):
-    _atomic_parquet(df, price_path(ticker))
+def confirmed_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """확정된 날짜의 행만 남긴다 (장중 미확정 '오늘' 행 제외)."""
+    if df.empty:
+        return df
+    return df[pd.to_datetime(df.index).normalize() <= confirmed_until()]
 
-def save_inv(ticker: str, df: pd.DataFrame):
-    _atomic_parquet(df, inv_path(ticker))
+def _save_confirmed(df: pd.DataFrame, path: Path, prev: pd.DataFrame | None) -> int:
+    """확정된 행만 저장하고, 저장된(파일에 남는) 행 수를 돌려준다.
+    미확정 행을 저장하면 이후 증분 업데이트가 그 날짜를 '이미 있음'으로 보고 건너뛰어
+    잠정치(종가·거래량·수급)가 영구히 남는다. prev(현재 파일 내용)와 같으면 다시 쓰지 않는다."""
+    df = confirmed_rows(df)
+    if not df.empty and (prev is None or not df.equals(prev)):
+        _atomic_parquet(df, path)
+    return len(df)
 
-def last_date(df: pd.DataFrame) -> str | None:
+def save_price(ticker: str, df: pd.DataFrame, prev: pd.DataFrame | None = None) -> int:
+    return _save_confirmed(df, price_path(ticker), prev)
+
+def save_inv(ticker: str, df: pd.DataFrame, prev: pd.DataFrame | None = None) -> int:
+    return _save_confirmed(df, inv_path(ticker), prev)
+
+
+def merge_rows(old: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
+    """저장된 데이터(old)에 새로 받은 데이터(new)를 병합한다.
+    - 같은 날짜는 new 값으로 교체 → 다시 받은 마지막 저장일의 잠정치가 확정치로 바뀐다
+    - new 에 없는 컬럼은 old 값을 유지 (예: Naver 2컬럼으로 다시 받은 행의 KRX 세부 주체 수급)
+    - 한쪽에만 있는 컬럼의 빈 칸은 0"""
+    if old.empty:
+        return new.sort_index()
+    if new.empty:
+        return old
+    old = old[~old.index.duplicated(keep="last")]
+    new = new[~new.index.duplicated(keep="last")]
+    cols = list(old.columns) + [c for c in new.columns if c not in old.columns]
+    merged = new.combine_first(old).reindex(columns=cols).fillna(0)
+    # 날짜 합집합으로 생긴 빈 칸 때문에 float 로 바뀐 정수 컬럼을 원래 형으로 되돌린다
+    for c in cols:
+        src = old[c] if c in old.columns else new[c]
+        if pd.api.types.is_integer_dtype(src.dtype) and not pd.api.types.is_integer_dtype(merged[c].dtype):
+            merged[c] = merged[c].round().astype(src.dtype)
+    merged.index.name = old.index.name
+    return merged.sort_index()
+
+
+def refresh_start(df: pd.DataFrame) -> str | None:
+    """조회 시 증분 업데이트 시작일(YYYYMMDD). 마지막 저장일을 '포함'해 다시 받아 덮어쓴다.
+    → 이전에 장중 잠정치로 저장된 마지막 행이 있어도 다음 조회에서 확정치로 교체된다.
+    오늘의 확정 행까지 이미 저장돼 있으면 None (다시 받을 것 없음)."""
     if df.empty:
         return None
-    idx = df.index[-1]
-    return idx.strftime("%Y%m%d") if hasattr(idx, "strftime") else str(idx)[:8].replace("-", "")
+    ld = pd.Timestamp(pd.to_datetime(df.index).max()).normalize()
+    today = pd.Timestamp(now_kst().date())
+    if ld == today and confirmed_until() == today:
+        return None
+    return ld.strftime("%Y%m%d")
 
 
 # ─────────────────────────────────────────────
@@ -405,6 +473,10 @@ def _sse(msg: str, pct: int = -1, done: bool = False) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _unconfirmed_note(df: pd.DataFrame, saved: int) -> str:
+    return " · 장중 미확정 행은 저장하지 않음" if len(df) > saved else ""
+
+
 def do_full_download(ticker: str):
     """제너레이터: SSE 메시지를 yield 하며 전체 이력 다운로드"""
     today = today_kst_str()
@@ -416,8 +488,9 @@ def do_full_download(ticker: str):
         if df_price.empty:
             yield _sse("⚠️ OHLCV 데이터를 가져오지 못했습니다.", done=True)
             return
-        save_price(ticker, df_price)
-        yield _sse(f"✅ OHLCV {len(df_price):,}행 저장 완료 (시작: {df_price.index[0].date()})", 30)
+        saved = save_price(ticker, df_price)
+        yield _sse(f"✅ OHLCV {saved:,}행 저장 완료 (시작: {df_price.index[0].date()})"
+                   f"{_unconfirmed_note(df_price, saved)}", 30)
     except Exception as e:
         yield _sse(f"❌ OHLCV 오류: {e}", done=True)
         return
@@ -443,9 +516,10 @@ def do_full_download(ticker: str):
         if all_inv:
             df_inv = pd.concat(all_inv).sort_index()
             df_inv = df_inv[~df_inv.index.duplicated(keep="last")]
-            save_inv(ticker, df_inv)
+            saved = save_inv(ticker, df_inv)
             inv_cols = list(df_inv.columns)
-            yield _sse(f"✅ 수급 {len(df_inv):,}행 저장 완료 ({', '.join(inv_cols)})", 95)
+            yield _sse(f"✅ 수급 {saved:,}행 저장 완료 ({', '.join(inv_cols)})"
+                       f"{_unconfirmed_note(df_inv, saved)}", 95)
         else:
             yield _sse("⚠️ 수급 데이터를 가져오지 못했습니다.", 95)
     except Exception as e:
@@ -457,25 +531,18 @@ def do_full_download(ticker: str):
 # ─────────────────────────────────────────────
 # 서버 수급 업데이트 (pykrx 13컬럼, 컬럼 업그레이드)
 # ─────────────────────────────────────────────
-def _harmonize_inv_columns(df_inv: pd.DataFrame, new_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """기존 수급과 새 수급의 컬럼 체계를 맞춘다.
+def merge_inv(df_inv: pd.DataFrame, new_df: pd.DataFrame) -> pd.DataFrame:
+    """기존 수급에 새 수급을 병합한다 (merge_rows: 같은 날짜는 새 값, 새 소스에 없는 컬럼은 기존 값 유지).
     - 새 데이터가 KRX(기관계 포함)면 기존 Naver '기관' → '기관계' 로 업그레이드
     - 새 데이터가 Naver('기관')인데 기존이 '기관계' 체계면 새 데이터 쪽을 '기관계' 로 맞춤
       (이 처리가 없으면 기관 수급이 '기관계'/'기관' 두 컬럼으로 쪼개진다)
     - 한쪽에만 있는 컬럼은 0 으로 채움
     """
-    df_inv, new_df = df_inv.copy(), new_df.copy()
     if "기관계" in new_df.columns and "기관" in df_inv.columns and "기관계" not in df_inv.columns:
         df_inv = df_inv.rename(columns={"기관": "기관계"})
     if "기관" in new_df.columns and "기관계" in df_inv.columns and "기관계" not in new_df.columns:
         new_df = new_df.rename(columns={"기관": "기관계"})
-    for col in new_df.columns:
-        if col not in df_inv.columns:
-            df_inv[col] = 0
-    for col in df_inv.columns:
-        if col not in new_df.columns:
-            new_df[col] = 0
-    return df_inv, new_df[df_inv.columns]
+    return merge_rows(df_inv, new_df)
 
 
 def _estimate_pages_for_dates(missing_dates: list, today_dt: pd.Timestamp) -> list[int]:
@@ -536,42 +603,46 @@ def server_update_ticker(ticker: str) -> tuple[str, int, bool]:
     df_inv.index = pd.to_datetime(df_inv.index).normalize()
     df_pr.index = pd.to_datetime(df_pr.index).normalize()
 
-    today_dt = pd.Timestamp(now_kst().date())
+    # 확정된 날짜까지만 대상: 장중(CONFIRM_TIME 전)에 실행하면 오늘은 잠정치라 받지 않는다
+    cu = confirmed_until()
     inv_start = df_inv.index.min()
     inv_end = df_inv.index.max()
 
     # 거래일 후보: price 기준 + inv 마지막 이후 영업일 추정
-    trading = df_pr.index[(df_pr.index >= inv_start) & (df_pr.index <= today_dt)]
-    if inv_end < today_dt - timedelta(days=1):
+    # (price 파일은 종목을 조회할 때만 갱신되므로 최근 거래일이 빠져 있을 수 있다)
+    trading = df_pr.index[(df_pr.index >= inv_start) & (df_pr.index <= cu)]
+    if inv_end < cu:
         estimated = pd.DatetimeIndex(
-            pd.bdate_range(inv_end + timedelta(days=1), today_dt)
+            pd.bdate_range(inv_end + timedelta(days=1), cu)
         ).normalize()
         trading = pd.DatetimeIndex(sorted(set(trading) | set(estimated)))
 
-    missing = sorted(set(trading) - set(df_inv.index.normalize()))
+    missing = sorted(set(trading) - set(df_inv.index))
     if not missing:
         return f"[{ticker}] 최신 상태", 0, True
 
-    from_str = missing[0].strftime("%Y%m%d")
-    to_str = missing[-1].strftime("%Y%m%d")
+    # 마지막 저장일도 함께 다시 받아 덮어쓴다: 이전에 장중 잠정치로 저장된 행이 남아 있어도
+    # 확정치로 교체된다 (누락일을 받는 같은 범위라 추가 요청은 거의 없다)
+    targets = sorted(set(missing) | {inv_end})
+    from_str = targets[0].strftime("%Y%m%d")
+    to_str = targets[-1].strftime("%Y%m%d")
 
     new_df = _server_fetch_inv(ticker, from_str, to_str)
     if new_df.empty:
         return f"[{ticker}] 수집 실패 ({len(missing)}일 누락)", 0, False
 
     new_df.index = pd.to_datetime(new_df.index).normalize()
-    new_df = new_df[new_df.index.isin(missing)]
+    new_df = new_df[new_df.index.isin(targets)]
     if new_df.empty:
         return f"[{ticker}] 해당 기간 거래 없음", 0, True
 
-    # 컬럼 체계 정합 (Naver 2컬럼 ↔ pykrx 13컬럼)
-    df_inv, new_df = _harmonize_inv_columns(df_inv, new_df)
+    added = int(new_df.index.isin(missing).sum())
+    # 컬럼 체계 정합 (Naver 2컬럼 ↔ pykrx 13컬럼) + 확정된 행만 저장
+    total = save_inv(ticker, merge_inv(df_inv, new_df), prev=df_inv)
 
-    df_updated = pd.concat([df_inv, new_df])
-    df_updated = df_updated[~df_updated.index.duplicated(keep="last")].sort_index()
-    save_inv(ticker, df_updated)
-
-    return f"[{ticker}] {len(new_df)}일 추가 (총 {len(df_updated)}행)", len(new_df), True
+    if not added:
+        return f"[{ticker}] 해당 기간 거래 없음", 0, True
+    return f"[{ticker}] {added}일 추가 (총 {total}행)", added, True
 
 
 def do_server_update_all(tickers: list[str] | None = None, stats: dict | None = None):
@@ -915,12 +986,12 @@ async def get_stock(ticker: str):
             cached = False
         else:
             cached = True
-            ld = last_date(df_price)
-            # 마지막 날짜 이후 증분 업데이트
-            if ld and ld < today:
-                next_day = (datetime.strptime(ld, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
+            # 증분 업데이트: 마지막 저장일부터(포함) 다시 받아 덮어쓴다.
+            # 장중 '오늘' 행은 화면에만 쓰고 저장하지 않는다(save_price 가 확정 행만 저장).
+            start = refresh_start(df_price)
+            if start:
                 new_p = krx_call(
-                    lambda: fetch_ohlcv_pykrx(ticker, next_day, today), timeout_sec=10)
+                    lambda: fetch_ohlcv_pykrx(ticker, start, today), timeout_sec=10)
                 if new_p is None or new_p.empty:
                     # KRX 실패 시 Naver 전체 이력으로 대체 (한 번의 요청으로 최신까지 확보)
                     # 네트워크가 끊겨도 저장된 데이터는 그대로 보여준다
@@ -930,11 +1001,11 @@ async def get_stock(ticker: str):
                         print(f"[{ticker}] OHLCV 갱신 실패 (저장된 데이터 사용): {e}")
                         naver_full = pd.DataFrame()
                     if not naver_full.empty:
-                        new_p = naver_full[naver_full.index > df_price.index.max()]
+                        new_p = naver_full[naver_full.index >= pd.Timestamp(start)]
                 if new_p is not None and not new_p.empty:
-                    df_price = pd.concat([df_price, new_p])
-                    df_price = df_price[~df_price.index.duplicated(keep="last")].sort_index()
-                    save_price(ticker, df_price)
+                    merged = merge_rows(df_price, new_p)
+                    save_price(ticker, merged, prev=df_price)
+                    df_price = merged
 
         # ── 수급 데이터 로드/업데이트
         df_inv = load_inv(ticker)
@@ -944,17 +1015,16 @@ async def get_stock(ticker: str):
             one_year_ago = (now_kst() - timedelta(days=365)).strftime("%Y%m%d")
             df_inv, inv_cols = fetch_investor_range(ticker, one_year_ago, today)
         else:
-            ld = last_date(df_inv)
-            if ld and ld < today:
-                next_day = (datetime.strptime(ld, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
-                new_i, _ = fetch_investor_range(ticker, next_day, today)
+            # 가격과 같은 규칙: 마지막 저장일 포함 재조회, 확정 행만 저장
+            start = refresh_start(df_inv)
+            if start:
+                new_i, _ = fetch_investor_range(ticker, start, today)
                 if not new_i.empty:
                     # 컬럼 체계가 다를 수 있으므로(Naver ↔ KRX) 맞춘 뒤 병합
-                    df_inv, new_i = _harmonize_inv_columns(df_inv, new_i)
-                    df_inv = pd.concat([df_inv, new_i])
-                    df_inv = df_inv[~df_inv.index.duplicated(keep="last")].sort_index()
+                    merged = merge_inv(df_inv, new_i)
+                    save_inv(ticker, merged, prev=df_inv)
+                    df_inv = merged
                     inv_cols = list(df_inv.columns)
-                    save_inv(ticker, df_inv)
 
         # ── 병합
         df_price["등락률"] = (df_price["종가"].pct_change() * 100).round(2)
@@ -1024,11 +1094,7 @@ def _write_local_state(updates: dict):
 
 
 def _auto_update_hm() -> tuple[int, int]:
-    try:
-        hh, mm = AUTO_UPDATE_TIME.split(":")
-        return int(hh), int(mm)
-    except Exception:
-        return 18, 40
+    return _parse_hm(AUTO_UPDATE_TIME, (18, 40))
 
 
 def latest_update_slot(now: datetime) -> datetime:

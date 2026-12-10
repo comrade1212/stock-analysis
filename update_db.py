@@ -9,9 +9,10 @@ update_db.py  — 수급 DB 일괄 업데이트
 동작:
 1. data/*_inv.parquet 스캔
 2. 각 종목의 price parquet로 거래일 캘린더 구성
-3. inv에 없는 날짜 탐지 (내부 빈 날짜 + 마지막 날 이후)
-4. pykrx KRX 시도 → 실패 시 Naver frgn 스크래핑 (기관 + 외국인)
-5. 업데이트 저장
+3. inv에 없는 날짜 탐지 (내부 빈 날짜 + 마지막 날 이후, 확정된 날짜까지만)
+4. Naver frgn 스크래핑 (기관 + 외국인) → 못 채운 날은 pykrx KRX 시도.
+   누락일이 있으면 마지막 저장일도 다시 받아 교체 (장중 잠정치로 저장됐던 행 복구)
+5. 업데이트 저장 (장중 미확정 '오늘' 행은 저장하지 않음, main.CONFIRM_TIME 기준)
 """
 
 import sys
@@ -26,9 +27,12 @@ import pandas as pd
 import requests
 from pykrx import stock as pykrx_stock
 
+# 확정 시각(장중 미확정 행) 판정과 병합 규칙은 서버/로컬 앱(main.py)과 같은 것을 쓴다.
+from main import KST, confirmed_until, merge_inv
+
 # main.py와 동일 규칙: DATA_DIR 환경변수가 있으면 그 경로(영구 볼륨)를 쓴다.
 DATA_DIR = Path(os.environ.get("DATA_DIR") or Path(__file__).parent / "data")
-TODAY = datetime.now().strftime("%Y%m%d")
+TODAY = datetime.now(KST).strftime("%Y%m%d")  # PC/서버 시간대와 무관하게 KST 기준
 TODAY_DT = pd.Timestamp(TODAY)
 
 _NAV_HDR = {
@@ -209,13 +213,15 @@ def update_ticker(ticker: str, session: requests.Session, gap_only: bool = False
     inv_start = df_inv.index.min()
     inv_end = df_inv.index.max()
 
-    # 오늘까지의 거래일 (inv 시작일 이후만)
-    all_trading = trading_days[(trading_days >= inv_start) & (trading_days <= TODAY_DT)]
+    # 확정된 날짜까지의 거래일 (inv 시작일 이후만).
+    # 장중(CONFIRM_TIME 전)에 실행하면 오늘은 잠정치라 대상에서 뺀다.
+    cu = confirmed_until()
+    all_trading = trading_days[(trading_days >= inv_start) & (trading_days <= cu)]
 
     if not gap_only:
         # inv 마지막 날 이후 영업일 추가 (Naver에서 실제 있는 날만 저장됨)
-        if inv_end < TODAY_DT - timedelta(days=1):
-            estimated = pd.bdate_range(inv_end + timedelta(days=1), TODAY_DT)
+        if inv_end < cu:
+            estimated = pd.bdate_range(inv_end + timedelta(days=1), cu)
             all_trading = pd.DatetimeIndex(
                 sorted(set(all_trading) | set(pd.DatetimeIndex(estimated).normalize()))
             )
@@ -228,18 +234,22 @@ def update_ticker(ticker: str, session: requests.Session, gap_only: bool = False
 
     print(f"[{ticker}] 누락 {len(missing)}일 발견: {missing[0].date()} ~ {missing[-1].date()}")
 
+    # 마지막 저장일도 함께 다시 받아 덮어쓴다: 이전에 장중 잠정치로 저장된 행이 남아 있어도
+    # 확정치로 교체된다.
+    targets = sorted(set(missing) | {inv_end})
+
     # ── 1순위: Naver frgn (기관+외국인, 로컬에서 항상 동작)
     new_rows = pd.DataFrame()
     total_pages = _naver_total_pages(ticker, session)
-    needed_pages = pages_for_dates(missing, total_pages)
+    needed_pages = pages_for_dates(targets, total_pages)
     if needed_pages:
         naver_df = fetch_naver_pages(ticker, needed_pages, session)
         if not naver_df.empty:
             naver_df.index = pd.to_datetime(naver_df.index).normalize()
-            new_rows = naver_df[naver_df.index.isin(missing)]
+            new_rows = naver_df[naver_df.index.isin(targets)]
 
     # ── 2순위: pykrx KRX (서버 환경 / 상세 컬럼 필요 시)
-    # 아직 못 채운 날짜가 있을 때 시도 (타임아웃 5초)
+    # 아직 못 채운 누락일이 있을 때 시도 (타임아웃 5초). 마지막 저장일 재확인만을 위해서는 부르지 않는다.
     missing_still = sorted(set(missing) - set(new_rows.index)) if not new_rows.empty else missing
     if missing_still:
         from_str = missing_still[0].strftime("%Y%m%d")
@@ -256,18 +266,23 @@ def update_ticker(ticker: str, session: requests.Session, gap_only: bool = False
         return f"[{ticker}] 데이터 수집 실패 (누락 {len(missing)}일)"
 
     # ── 병합 & 저장
-    # 컬럼 정합성
+    # 컬럼 정합성 + 같은 날짜는 새 값으로 교체 (새 소스에 없는 컬럼은 기존 값 유지)
+    filled = int(new_rows.index.isin(missing).sum())
     new_rows = _align_columns(new_rows, df_inv)
-    df_updated = pd.concat([df_inv, new_rows])
-    df_updated = df_updated[~df_updated.index.duplicated(keep="last")].sort_index()
+    df_updated = merge_inv(df_inv, new_rows)
+    # 확정된 행만 저장 (이전 버전이 저장한 오늘 장중 행이 있으면 여기서 빠진다)
+    df_updated = df_updated[df_updated.index <= cu]
     df_updated.to_parquet(inv_file)
 
-    filled = len(new_rows)
+    if not filled:
+        return f"[{ticker}] 데이터 수집 실패 (누락 {len(missing)}일)"
     return f"[{ticker}] {filled}일 추가 완료 (총 {len(df_updated)}행)"
 
 
 def _align_columns(new_df: pd.DataFrame, ref_df: pd.DataFrame) -> pd.DataFrame:
-    """새 데이터 컬럼을 기존 df 컬럼에 맞춤 (없는 컬럼은 0으로 채움)"""
+    """새 데이터 컬럼 이름을 기존 df 체계에 맞춤.
+    없는 컬럼은 여기서 채우지 않는다: 병합(merge_inv) 때 기존 날짜는 기존 값을 유지하고
+    새 날짜는 0 이 된다 (여기서 0 을 채우면 다시 받은 기존 행의 세부 주체 값이 0 으로 덮인다)."""
     ref_cols = list(ref_df.columns)
     # 기관 컬럼 이름 체계(Naver '기관' / KRX '기관계')를 기존 파일 쪽에 맞춘다.
     # 맞추지 않으면 기관 수급이 두 컬럼으로 쪼개져 저장된다.
@@ -275,10 +290,6 @@ def _align_columns(new_df: pd.DataFrame, ref_df: pd.DataFrame) -> pd.DataFrame:
         new_df = new_df.rename(columns={"기관": "기관계"})
     elif "기관" in ref_cols and "기관계" in new_df.columns and "기관" not in new_df.columns:
         new_df = new_df.rename(columns={"기관계": "기관"})
-    for col in ref_cols:
-        if col not in new_df.columns:
-            new_df = new_df.copy()
-            new_df[col] = 0
     # ref에 없는 컬럼은 그대로 추가 (컬럼 확장)
     return new_df
 

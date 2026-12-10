@@ -87,6 +87,25 @@ dist/StockSupply/StockSupply --selftest   # Windows: dist\StockSupply\StockSuppl
 
 ---
 
+## 📌 장중 데이터(미확정 행) 처리 규칙 — 서버·로컬 공통
+
+장중에 받은 **오늘** 일봉(종가·거래량)과 수급은 진행 중인 잠정치다. 이전 버전은 이 행을 parquet 에 저장했고,
+증분 업데이트가 "마지막 저장일 다음 날부터"만 받았기 때문에 **전날 장중 값이 영구히 남는** 문제가 있었다.
+
+| 규칙 | 내용 |
+|---|---|
+| 확정 시각 | `CONFIRM_TIME` (KST, 기본 `18:00`). 이 시각 전의 오늘 행은 **화면에만 표시하고 저장하지 않는다** |
+| 저장 | `save_price`/`save_inv` 가 확정된 행만 저장 → 조회·전체 다운로드·일괄 업데이트 모든 경로에 적용 |
+| 조회 시 증분 | 마지막 저장일을 **포함해** 다시 받아 덮어쓴다 → 이전 버전이 남긴 잠정치도 다음 조회 때 확정값으로 교체 |
+| 일괄 업데이트 | 누락일이 있으면 마지막 저장일도 같이 다시 받아 교체. 장중 실행 시 오늘은 대상에서 제외. 확정 시각 이후 실행(cron·자동 업데이트 18:40)이면 price 파일에 오늘 행이 없어도 오늘 수급을 받는다 |
+| 열 보존 | 다시 받은 행이 Naver 2컬럼이어도 기존 KRX 세부 주체(개인·금융투자 등) 값은 0 으로 덮지 않는다 |
+
+- 장중에는 조회할 때마다 최신 장중 값을 다시 받는다(이전 버전은 첫 조회 값을 그날 내내 재사용).
+- `CONFIRM_TIME` 은 서버는 Railway Variables, 로컬은 환경변수로 바꿀 수 있다. 일괄 업데이트 시각(18:40)보다 늦게 두면 당일 수급이 다음 날 저장된다.
+- 회귀 테스트: `pip install -r requirements-dev.txt && pytest -q` (네트워크·시각을 모킹, 서버/로컬 모드 양쪽 실행)
+
+---
+
 # 부록: Railway 서버 배포 (기존)
 
 ## 💰 Railway 비용 구조와 월 $5 이내로 유지하는 방법
@@ -204,7 +223,8 @@ local_app.py          로컬 실행기 (설정 로드, 127.0.0.1 서버 기동, 
 settings.example.ini  로컬 설정 템플릿 (최초 실행 시 settings.ini 로 복사)
 start.bat / start.command / start.sh   로컬 실행 스크립트 (Windows / macOS / Linux)
 packaging/            PyInstaller 빌드 정의 + 실행파일 동봉 안내문
-update_db.py          로컬 일괄 업데이트 스크립트 (CLI)
+update_db.py          로컬 일괄 업데이트 스크립트 (CLI, 확정 시각·병합 규칙은 main.py 것을 사용)
+tests/                회귀 테스트 (pytest, requirements-dev.txt)
 cron_trigger.py       외부 cron에서 update-all 을 호출하는 헬퍼 (Actions 워크플로가 동일 역할)
 railway.json          Railway 배포 설정 (앱 슬립 포함)
 render.yaml           Render 전용 설정 (Railway에서는 사용되지 않음)
