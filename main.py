@@ -19,6 +19,7 @@ import json
 import re
 import os
 import math
+import sys
 import time
 
 UPDATE_SECRET = os.environ.get("UPDATE_SECRET", "")
@@ -27,6 +28,20 @@ UPDATE_SECRET = os.environ.get("UPDATE_SECRET", "")
 DATA_DIR = Path(os.environ.get("DATA_DIR") or Path(__file__).parent / "data")
 import requests as _requests  # Naver 스크래핑용
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+# 정적 파일은 실행 위치(cwd)와 무관하게 찾는다.
+# PyInstaller 로 묶인 실행파일에서는 리소스가 sys._MEIPASS 아래에 풀린다.
+BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+STATIC_DIR = BASE_DIR / "static"
+
+# LOCAL_MODE=1: 개인 PC 실행 모드 (local_app.py 가 설정).
+#  - 127.0.0.1 에만 바인딩되므로 관리용 엔드포인트를 시크릿 없이 허용
+#  - 서버의 GitHub Actions cron 대신 앱이 직접 장 마감 후 수급 업데이트 수행
+LOCAL_MODE = os.environ.get("LOCAL_MODE") == "1"
+AUTO_UPDATE = os.environ.get("AUTO_UPDATE", "1") != "0"
+AUTO_UPDATE_TIME = os.environ.get("AUTO_UPDATE_TIME", "18:40")  # KST, 평일
+LOCAL_STATE_FILE = DATA_DIR / "local_state.json"
+TICKER_CACHE_FILE = DATA_DIR / "ticker_cache.json"
 
 ticker_cache: dict = {}
 cache_ready = False
@@ -57,9 +72,14 @@ krx_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 _krx_state = {"fails": 0, "disabled_until": 0.0}
 _KRX_FAIL_LIMIT = 3
 _KRX_COOLDOWN_SEC = 3600
+# pykrx 1.2+ 는 KRX 데이터 조회에 로그인(KRX_ID/KRX_PW 환경변수)이 필요하다.
+# 로컬 모드에서 계정이 없으면 KRX 호출 자체를 생략해 매 조회마다 타임아웃을 기다리지 않는다.
+KRX_ENABLED = (not LOCAL_MODE) or bool(os.environ.get("KRX_ID") and os.environ.get("KRX_PW"))
 
 def krx_call(fn, timeout_sec: float = 8.0):
     """pykrx 호출을 타임아웃과 함께 실행. 실패/타임아웃 시 None 반환."""
+    if not KRX_ENABLED:
+        return None
     if time.time() < _krx_state["disabled_until"]:
         return None
     fut = krx_pool.submit(fn)
@@ -105,20 +125,52 @@ def build_cache():
             market = "KOSPI" if item.get("marketEngName") == "KOSPI" else "KOSDAQ"
             result[item["short_code"]] = {"name": item["codeName"], "market": market}
     except Exception as e:
-        print(f"[Cache] 오류: {e}")
+        print(f"[Cache] KRX 종목검색 오류: {e}")
+
+    # KRX 가 로그인을 요구하는 경우: pykrx 로그인 세션으로 같은 목록을 조회
+    if not result and KRX_ENABLED and os.environ.get("KRX_ID"):
+        df = krx_call(_fetch_ticker_list_pykrx, timeout_sec=20)
+        if df is not None and not df.empty:
+            for _, item in df.iterrows():
+                market = "KOSPI" if item.get("marketEngName") == "KOSPI" else "KOSDAQ"
+                result[str(item["short_code"])] = {"name": item["codeName"], "market": market}
+
+    if result:
+        # 다음 실행 때 KRX 가 응답하지 않아도 검색이 되도록 디스크에 보관
+        try:
+            TICKER_CACHE_FILE.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        except Exception as e:
+            print(f"[Cache] 종목 목록 저장 실패: {e}")
+    elif TICKER_CACHE_FILE.exists():
+        try:
+            result = json.loads(TICKER_CACHE_FILE.read_text(encoding="utf-8"))
+            print("[Cache] KRX 응답 없음 → 저장된 종목 목록 사용")
+        except Exception as e:
+            print(f"[Cache] 저장된 종목 목록 읽기 실패: {e}")
+
     ticker_cache = result
     cache_ready = True
     print(f"[Cache] 종목 {len(ticker_cache)}개 로드 완료")
 
 
+def _fetch_ticker_list_pykrx() -> pd.DataFrame:
+    from pykrx.website.krx.market.core import 상장종목검색
+    return 상장종목검색().fetch(mktsel="ALL")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     threading.Thread(target=build_cache, daemon=True).start()
+    if LOCAL_MODE:
+        threading.Thread(target=_auto_update_loop, daemon=True).start()
     yield
 
 
 app = FastAPI(title="한국 주식 수급분석", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+if not LOCAL_MODE:
+    # 로컬 모드는 UI 와 API 가 같은 출처라 CORS 가 필요 없다.
+    # 열어 두면 사용자가 방문한 임의의 웹페이지가 127.0.0.1 API 를 호출할 수 있다.
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 # CPU 스파이크(=Railway 과금)를 줄이기 위해 워커 수를 보수적으로 유지
 pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
 
@@ -138,13 +190,30 @@ def load_price(ticker: str) -> pd.DataFrame:
 
 def load_inv(ticker: str) -> pd.DataFrame:
     p = inv_path(ticker)
-    return pd.read_parquet(p) if p.exists() else pd.DataFrame()
+    return _repair_split_institution(pd.read_parquet(p)) if p.exists() else pd.DataFrame()
+
+
+def _repair_split_institution(df: pd.DataFrame) -> pd.DataFrame:
+    """이전 버전 업데이트 버그 복구: 기존 행은 '기관계', Naver 로 추가된 행은 '기관' 에
+    값이 들어가 기관 수급이 두 컬럼으로 쪼개진 파일을 하나('기관계')로 합친다.
+    (한 행에서 두 컬럼이 동시에 값을 갖는 경우는 없으므로 합산이 곧 복원)"""
+    if "기관" in df.columns and "기관계" in df.columns:
+        df = df.copy()
+        df["기관계"] = df["기관계"].fillna(0) + df["기관"].fillna(0)
+        df = df.drop(columns=["기관"])
+    return df
+
+def _atomic_parquet(df: pd.DataFrame, path: Path):
+    """임시 파일에 쓴 뒤 교체한다. 쓰는 도중 프로그램이 종료돼도 기존 파일이 깨지지 않는다."""
+    tmp = path.with_name(path.name + ".tmp")
+    df.to_parquet(tmp)
+    os.replace(tmp, path)
 
 def save_price(ticker: str, df: pd.DataFrame):
-    df.to_parquet(price_path(ticker))
+    _atomic_parquet(df, price_path(ticker))
 
 def save_inv(ticker: str, df: pd.DataFrame):
-    df.to_parquet(inv_path(ticker))
+    _atomic_parquet(df, inv_path(ticker))
 
 def last_date(df: pd.DataFrame) -> str | None:
     if df.empty:
@@ -388,17 +457,25 @@ def do_full_download(ticker: str):
 # ─────────────────────────────────────────────
 # 서버 수급 업데이트 (pykrx 13컬럼, 컬럼 업그레이드)
 # ─────────────────────────────────────────────
-def _upgrade_inv_columns(df_inv: pd.DataFrame, new_df: pd.DataFrame) -> pd.DataFrame:
-    """기존 inv parquet를 pykrx 13컬럼 체계로 업그레이드.
-    Naver의 '기관' → '기관계' rename, 없는 컬럼은 0으로 채움.
+def _harmonize_inv_columns(df_inv: pd.DataFrame, new_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """기존 수급과 새 수급의 컬럼 체계를 맞춘다.
+    - 새 데이터가 KRX(기관계 포함)면 기존 Naver '기관' → '기관계' 로 업그레이드
+    - 새 데이터가 Naver('기관')인데 기존이 '기관계' 체계면 새 데이터 쪽을 '기관계' 로 맞춤
+      (이 처리가 없으면 기관 수급이 '기관계'/'기관' 두 컬럼으로 쪼개진다)
+    - 한쪽에만 있는 컬럼은 0 으로 채움
     """
-    df_inv = df_inv.copy()
-    if "기관" in df_inv.columns and "기관계" not in df_inv.columns:
+    df_inv, new_df = df_inv.copy(), new_df.copy()
+    if "기관계" in new_df.columns and "기관" in df_inv.columns and "기관계" not in df_inv.columns:
         df_inv = df_inv.rename(columns={"기관": "기관계"})
+    if "기관" in new_df.columns and "기관계" in df_inv.columns and "기관계" not in new_df.columns:
+        new_df = new_df.rename(columns={"기관": "기관계"})
     for col in new_df.columns:
         if col not in df_inv.columns:
             df_inv[col] = 0
-    return df_inv
+    for col in df_inv.columns:
+        if col not in new_df.columns:
+            new_df[col] = 0
+    return df_inv, new_df[df_inv.columns]
 
 
 def _estimate_pages_for_dates(missing_dates: list, today_dt: pd.Timestamp) -> list[int]:
@@ -444,17 +521,17 @@ def _server_fetch_inv(ticker: str, from_date: str, to_date: str) -> pd.DataFrame
     return pd.DataFrame()
 
 
-def server_update_ticker(ticker: str) -> tuple[str, int]:
-    """서버에서 한 종목 수급 업데이트. (메시지, 추가된 행 수) 반환"""
+def server_update_ticker(ticker: str) -> tuple[str, int, bool]:
+    """한 종목 수급 업데이트. (메시지, 추가된 행 수, 성공 여부) 반환"""
     inv_file = inv_path(ticker)
     price_file = price_path(ticker)
     if not inv_file.exists() or not price_file.exists():
-        return f"[{ticker}] 파일 없음", 0
+        return f"[{ticker}] 파일 없음", 0, False
 
     df_inv = load_inv(ticker)
     df_pr = load_price(ticker)
     if df_inv.empty or df_pr.empty:
-        return f"[{ticker}] 데이터 없음", 0
+        return f"[{ticker}] 데이터 없음", 0, False
 
     df_inv.index = pd.to_datetime(df_inv.index).normalize()
     df_pr.index = pd.to_datetime(df_pr.index).normalize()
@@ -473,62 +550,63 @@ def server_update_ticker(ticker: str) -> tuple[str, int]:
 
     missing = sorted(set(trading) - set(df_inv.index.normalize()))
     if not missing:
-        return f"[{ticker}] 최신 상태", 0
+        return f"[{ticker}] 최신 상태", 0, True
 
     from_str = missing[0].strftime("%Y%m%d")
     to_str = missing[-1].strftime("%Y%m%d")
 
     new_df = _server_fetch_inv(ticker, from_str, to_str)
     if new_df.empty:
-        return f"[{ticker}] 수집 실패 ({len(missing)}일 누락)", 0
+        return f"[{ticker}] 수집 실패 ({len(missing)}일 누락)", 0, False
 
     new_df.index = pd.to_datetime(new_df.index).normalize()
     new_df = new_df[new_df.index.isin(missing)]
     if new_df.empty:
-        return f"[{ticker}] 해당 기간 거래 없음", 0
+        return f"[{ticker}] 해당 기간 거래 없음", 0, True
 
-    # 컬럼 업그레이드 (Naver 2컬럼 → pykrx 13컬럼)
-    df_inv = _upgrade_inv_columns(df_inv, new_df)
-    # 새 데이터도 기존 컬럼에 맞춤 (누락 컬럼 0으로)
-    for col in df_inv.columns:
-        if col not in new_df.columns:
-            new_df = new_df.copy()
-            new_df[col] = 0
-    new_df = new_df[df_inv.columns]
+    # 컬럼 체계 정합 (Naver 2컬럼 ↔ pykrx 13컬럼)
+    df_inv, new_df = _harmonize_inv_columns(df_inv, new_df)
 
     df_updated = pd.concat([df_inv, new_df])
     df_updated = df_updated[~df_updated.index.duplicated(keep="last")].sort_index()
     save_inv(ticker, df_updated)
 
-    return f"[{ticker}] {len(new_df)}일 추가 (총 {len(df_updated)}행)", len(new_df)
+    return f"[{ticker}] {len(new_df)}일 추가 (총 {len(df_updated)}행)", len(new_df), True
 
 
-def do_server_update_all(tickers: list[str] | None = None):
-    """SSE 제너레이터: 모든 종목(또는 지정 종목) 서버 업데이트"""
+def do_server_update_all(tickers: list[str] | None = None, stats: dict | None = None):
+    """SSE 제너레이터: 모든 종목(또는 지정 종목) 수급 업데이트.
+    stats 를 넘기면 total/ok/fail/added 집계를 채운다."""
+    if stats is None:
+        stats = {}
     if tickers is None:
         tickers = sorted(
             p.stem.replace("_inv", "")
             for p in DATA_DIR.glob("*_inv.parquet")
         )
+    stats.update(total=len(tickers), ok=0, fail=0, added=0)
     if not tickers:
         yield _sse("업데이트할 종목 없음", done=True)
         return
 
     total = len(tickers)
-    yield _sse(f"서버 수급 업데이트 시작: {total}개 종목", 0)
+    yield _sse(f"수급 업데이트 시작: {total}개 종목", 0)
 
-    added_total = 0
     for i, ticker in enumerate(tickers):
         pct = int((i / total) * 100)
         try:
-            msg, added = server_update_ticker(ticker)
-            added_total += added
+            msg, added, ok = server_update_ticker(ticker)
+            stats["added"] += added
+            stats["ok" if ok else "fail"] += 1
             yield _sse(msg, pct)
         except Exception as e:
+            stats["fail"] += 1
             yield _sse(f"[{ticker}] 오류: {e}", pct)
         time.sleep(0.2)
 
-    yield _sse(f"완료: {total}개 종목, {added_total}일 추가", 100, done=True)
+    # 형식 주의: GitHub Actions 워크플로가 "완료: ... N일 추가" 를 파싱한다
+    tail = f" (실패 {stats['fail']}개)" if stats["fail"] else ""
+    yield _sse(f"완료: {total}개 종목, {stats['added']}일 추가{tail}", 100, done=True)
 
 
 # ─────────────────────────────────────────────
@@ -616,40 +694,94 @@ def search(q: str = Query(..., min_length=1)):
     try:
         return krx_search_by_code(q)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        # KRX 미응답은 '결과 없음'으로 처리 (화면에서 6자리 코드 직접 조회 가능)
+        print(f"[Search] KRX 검색 실패: {e}")
+        return []
 
 
 # 업데이트 진행 상태 (중복 실행 방지 + 상태 조회용)
 _update_state = {"running": False, "started_at": None, "started_ts": 0.0,
-                 "finished_at": None, "last_message": None}
+                 "finished_at": None, "last_message": None,
+                 "trigger": None, "pct": 0, "log": []}
 _update_lock = threading.Lock()
 # running 이 이 시간보다 오래 유지되면 죽은 실행으로 보고 새 실행을 허용한다
 _UPDATE_STALE_SEC = 2 * 60 * 60
+_UPDATE_LOG_MAX = 1000
 
 
-def _run_update_thread(ticker_list, q: queue.Queue):
-    """백그라운드 스레드에서 전체 업데이트 실행.
-    클라이언트(cron)가 연결을 끊어도 업데이트는 끝까지 진행된다."""
+def _record_progress(msg: str):
+    """SSE 메시지를 상태에 기록 (로컬 UI 는 이것을 폴링해 진행 상황을 표시)"""
+    _update_state["last_message"] = msg
     try:
-        for msg in do_server_update_all(ticker_list):
-            _update_state["last_message"] = msg
-            q.put(msg)
+        payload = json.loads(msg[len("data: "):].strip())
+    except Exception:
+        return
+    if "pct" in payload:
+        _update_state["pct"] = payload["pct"]
+    log = _update_state["log"]
+    log.append(payload.get("msg", ""))
+    if len(log) > _UPDATE_LOG_MAX:
+        del log[:len(log) - _UPDATE_LOG_MAX]
+
+
+def _run_update_thread(ticker_list, q: queue.Queue | None):
+    """백그라운드 스레드에서 전체 업데이트 실행.
+    클라이언트(cron/브라우저)가 연결을 끊어도 업데이트는 끝까지 진행된다."""
+    stats: dict = {}
+    completed = False
+    try:
+        for msg in do_server_update_all(ticker_list, stats):
+            _record_progress(msg)
+            if q is not None:
+                q.put(msg)
+        completed = True
     except Exception as e:
-        q.put(_sse(f"업데이트 스레드 오류: {e}", done=True))
+        err = _sse(f"업데이트 스레드 오류: {e}", done=True)
+        _record_progress(err)
+        if q is not None:
+            q.put(err)
     finally:
         _update_state["running"] = False
         _update_state["finished_at"] = now_kst().isoformat()
-        q.put(None)
+        # 로컬 모드: 전체 업데이트가 (전 종목 실패가 아닌 상태로) 끝났으면 기록 → 자동 업데이트 판단에 사용
+        if (LOCAL_MODE and completed and ticker_list is None
+                and (stats.get("total", 0) == 0 or stats.get("fail", 0) < stats.get("total", 0))):
+            _write_local_state({"last_update_finished": now_kst().isoformat()})
+        if q is not None:
+            q.put(None)
 
 
-@app.get("/api/admin/update-all")
-async def admin_update_all(
-    tickers: str = Query(None, description="쉼표 구분 종목코드. 없으면 전체"),
-    x_update_secret: str | None = Header(None),
-):
-    """서버에서 수급 업데이트 (SSE 스트리밍, 백그라운드 실행).
-    X-Update-Secret 헤더가 UPDATE_SECRET 환경변수와 일치해야 한다.
-    """
+def _start_update(ticker_list: list[str] | None, q: queue.Queue | None = None,
+                  trigger: str = "manual") -> bool:
+    """업데이트 스레드 기동. 이미 실행 중이면 False."""
+    with _update_lock:
+        if _update_state["running"]:
+            # 워커가 죽어 running 이 남아버린 경우까지 영구히 막지는 않는다.
+            started_ts = _update_state.get("started_ts") or 0
+            if time.time() - started_ts < _UPDATE_STALE_SEC:
+                return False
+        _update_state["running"] = True
+        _update_state["started_at"] = now_kst().isoformat()
+        _update_state["started_ts"] = time.time()
+        _update_state["finished_at"] = None
+        _update_state["trigger"] = trigger
+        _update_state["pct"] = 0
+        _update_state["log"] = []
+
+    try:
+        threading.Thread(target=_run_update_thread, args=(ticker_list, q), daemon=True).start()
+    except Exception:
+        # 스레드 기동 실패 시 running 을 되돌리지 않으면 이후 모든 요청이 409로 영구히 막힌다
+        with _update_lock:
+            _update_state["running"] = False
+            _update_state["finished_at"] = now_kst().isoformat()
+        raise
+    return True
+
+
+def _require_admin(x_update_secret: str | None):
+    if LOCAL_MODE:
+        return  # 127.0.0.1 전용 실행이므로 시크릿 불필요
     if not UPDATE_SECRET:
         raise HTTPException(
             status_code=503,
@@ -657,27 +789,25 @@ async def admin_update_all(
     if x_update_secret != UPDATE_SECRET:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    with _update_lock:
-        if _update_state["running"]:
-            # 워커가 죽어 running 이 남아버린 경우까지 영구히 막지는 않는다.
-            started_ts = _update_state.get("started_ts") or 0
-            if time.time() - started_ts < _UPDATE_STALE_SEC:
-                raise HTTPException(status_code=409, detail="이미 업데이트가 진행 중입니다")
-        _update_state["running"] = True
-        _update_state["started_at"] = now_kst().isoformat()
-        _update_state["started_ts"] = time.time()
-        _update_state["finished_at"] = None
+
+@app.get("/api/admin/update-all")
+async def admin_update_all(
+    tickers: str = Query(None, description="쉼표 구분 종목코드. 없으면 전체"),
+    x_update_secret: str | None = Header(None),
+):
+    """수급 업데이트 (SSE 스트리밍, 백그라운드 실행).
+    서버 모드: X-Update-Secret 헤더가 UPDATE_SECRET 환경변수와 일치해야 한다.
+    """
+    _require_admin(x_update_secret)
 
     ticker_list = [t.strip() for t in tickers.split(",")] if tickers else None
     q: queue.Queue = queue.Queue()
     try:
-        threading.Thread(target=_run_update_thread, args=(ticker_list, q), daemon=True).start()
+        started = _start_update(ticker_list, q, trigger="api")
     except Exception as e:
-        # 스레드 기동 실패 시 running 을 되돌리지 않으면 이후 모든 요청이 409로 영구히 막힌다
-        with _update_lock:
-            _update_state["running"] = False
-            _update_state["finished_at"] = now_kst().isoformat()
         raise HTTPException(status_code=500, detail=f"업데이트 스레드 기동 실패: {e}")
+    if not started:
+        raise HTTPException(status_code=409, detail="이미 업데이트가 진행 중입니다")
 
     async def async_generate():
         loop = asyncio.get_event_loop()
@@ -697,7 +827,7 @@ async def admin_update_all(
 @app.get("/api/admin/status")
 def admin_status(x_update_secret: str | None = Header(None)):
     """데이터 디렉터리/업데이트 상태 점검용 (볼륨 마운트·데이터 최신성 확인)"""
-    if UPDATE_SECRET and x_update_secret != UPDATE_SECRET:
+    if not LOCAL_MODE and UPDATE_SECRET and x_update_secret != UPDATE_SECRET:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     inv_files = sorted(DATA_DIR.glob("*_inv.parquet"))
@@ -715,7 +845,7 @@ def admin_status(x_update_secret: str | None = Header(None)):
         "inv_files": len(inv_files),
         "price_files": len(price_files),
         "update_secret_set": bool(UPDATE_SECRET),
-        "update_state": _update_state,
+        "update_state": {k: v for k, v in _update_state.items() if k != "log"},
         "krx_disabled": time.time() < _krx_state["disabled_until"],
         "server_time_kst": now_kst().isoformat(),
         "inv_last_dates_sample": samples,
@@ -770,12 +900,17 @@ async def get_stock(ticker: str):
         df_price = load_price(ticker)
         if df_price.empty:
             # 캐시 없음: Naver 전체 이력 (요청 1번, KRX 차단과 무관하게 동작)
-            df_price = fetch_ohlcv_full_naver(ticker)
+            net_err = None
+            try:
+                df_price = fetch_ohlcv_full_naver(ticker)
+            except Exception as e:
+                net_err, df_price = e, pd.DataFrame()
             if df_price is None or df_price.empty:
                 df_price = krx_call(
                     lambda: fetch_ohlcv_pykrx(ticker, "19900101", today), timeout_sec=15)
             if df_price is None or df_price.empty:
-                raise ValueError(f"종목 데이터 없음: {ticker}")
+                hint = f" (Naver 접속 실패: {net_err})" if net_err else ""
+                raise ValueError(f"종목 데이터 없음: {ticker}{hint}")
             save_price(ticker, df_price)
             cached = False
         else:
@@ -788,7 +923,12 @@ async def get_stock(ticker: str):
                     lambda: fetch_ohlcv_pykrx(ticker, next_day, today), timeout_sec=10)
                 if new_p is None or new_p.empty:
                     # KRX 실패 시 Naver 전체 이력으로 대체 (한 번의 요청으로 최신까지 확보)
-                    naver_full = fetch_ohlcv_full_naver(ticker)
+                    # 네트워크가 끊겨도 저장된 데이터는 그대로 보여준다
+                    try:
+                        naver_full = fetch_ohlcv_full_naver(ticker)
+                    except Exception as e:
+                        print(f"[{ticker}] OHLCV 갱신 실패 (저장된 데이터 사용): {e}")
+                        naver_full = pd.DataFrame()
                     if not naver_full.empty:
                         new_p = naver_full[naver_full.index > df_price.index.max()]
                 if new_p is not None and not new_p.empty:
@@ -807,13 +947,13 @@ async def get_stock(ticker: str):
             ld = last_date(df_inv)
             if ld and ld < today:
                 next_day = (datetime.strptime(ld, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
-                new_i, new_cols = fetch_investor_range(ticker, next_day, today)
+                new_i, _ = fetch_investor_range(ticker, next_day, today)
                 if not new_i.empty:
-                    # 기관계 재계산 (컬럼이 맞지 않을 수 있으므로)
+                    # 컬럼 체계가 다를 수 있으므로(Naver ↔ KRX) 맞춘 뒤 병합
+                    df_inv, new_i = _harmonize_inv_columns(df_inv, new_i)
                     df_inv = pd.concat([df_inv, new_i])
                     df_inv = df_inv[~df_inv.index.duplicated(keep="last")].sort_index()
-                    if not inv_cols:
-                        inv_cols = new_cols
+                    inv_cols = list(df_inv.columns)
                     save_inv(ticker, df_inv)
 
         # ── 병합
@@ -864,4 +1004,171 @@ async def get_stock(ticker: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-app.mount("/", StaticFiles(directory="static", html=True), name="static")
+# ─────────────────────────────────────────────
+# 로컬 모드 전용: 자동 업데이트 스케줄러 + 데이터 관리 API
+# ─────────────────────────────────────────────
+def _read_local_state() -> dict:
+    try:
+        return json.loads(LOCAL_STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _write_local_state(updates: dict):
+    state = _read_local_state()
+    state.update(updates)
+    try:
+        LOCAL_STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        print(f"[Local] 상태 저장 실패: {e}")
+
+
+def _auto_update_hm() -> tuple[int, int]:
+    try:
+        hh, mm = AUTO_UPDATE_TIME.split(":")
+        return int(hh), int(mm)
+    except Exception:
+        return 18, 40
+
+
+def latest_update_slot(now: datetime) -> datetime:
+    """now 이전(포함) 가장 최근의 '평일 AUTO_UPDATE_TIME' 시각 (KST).
+    GitHub Actions cron(평일 18:40 KST)과 같은 기준이다."""
+    hh, mm = _auto_update_hm()
+    for back in range(8):
+        day = (now - timedelta(days=back)).date()
+        if day.weekday() >= 5:
+            continue
+        slot = datetime(day.year, day.month, day.day, hh, mm, tzinfo=KST)
+        if slot <= now:
+            return slot
+    return now  # 도달 불가 (8일 안에 평일은 반드시 있음)
+
+
+def next_update_slot(now: datetime) -> datetime:
+    """now 이후 첫 '평일 AUTO_UPDATE_TIME' 시각 (KST)"""
+    hh, mm = _auto_update_hm()
+    for fwd in range(8):
+        day = (now + timedelta(days=fwd)).date()
+        if day.weekday() >= 5:
+            continue
+        slot = datetime(day.year, day.month, day.day, hh, mm, tzinfo=KST)
+        if slot > now:
+            return slot
+    return now
+
+
+def auto_update_due(now: datetime | None = None) -> bool:
+    """마지막 전체 업데이트 이후 장 마감 업데이트 시각이 지났으면 True"""
+    if not any(DATA_DIR.glob("*_inv.parquet")):
+        return False
+    now = now or now_kst()
+    last = _read_local_state().get("last_update_finished")
+    if not last:
+        return True
+    try:
+        last_dt = datetime.fromisoformat(last)
+    except ValueError:
+        return True
+    if last_dt.tzinfo is None:
+        last_dt = last_dt.replace(tzinfo=KST)
+    return last_dt < latest_update_slot(now)
+
+
+_AUTO_CHECK_SEC = 600        # 10분마다 확인 (앱을 켜 둔 채 18:40 을 넘기는 경우 대비)
+_AUTO_RETRY_SEC = 3600       # 전 종목 실패(네트워크 끊김 등) 시 재시도 간격
+
+
+def _auto_update_loop():
+    """로컬 모드 자동 업데이트: 앱 실행 시 + 실행 중 매일 장 마감 후."""
+    if not AUTO_UPDATE:
+        return
+    time.sleep(5)  # 서버 기동 직후 첫 화면 로딩과 겹치지 않게
+    next_try = 0.0
+    while True:
+        try:
+            if time.time() >= next_try and not _update_state["running"] and auto_update_due():
+                print("[Auto] 장 마감 후 수급 업데이트 시작")
+                if _start_update(None, trigger="auto"):
+                    next_try = time.time() + _AUTO_RETRY_SEC
+        except Exception as e:
+            print(f"[Auto] 오류: {e}")
+        time.sleep(_AUTO_CHECK_SEC)
+
+
+def _require_local():
+    if not LOCAL_MODE:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+@app.get("/api/config")
+def get_config():
+    return {
+        "local": LOCAL_MODE,
+        "auto_update": LOCAL_MODE and AUTO_UPDATE,
+        "auto_update_time": AUTO_UPDATE_TIME,
+        "krx_enabled": KRX_ENABLED,
+        "data_dir": str(DATA_DIR) if LOCAL_MODE else None,
+    }
+
+
+def _last_date_str(df: pd.DataFrame) -> str | None:
+    if df.empty:
+        return None
+    return str(pd.to_datetime(df.index).max().date())
+
+
+@app.get("/api/local/tickers")
+def local_tickers():
+    """로컬에 저장된 종목 목록 (가격/수급 마지막 날짜)"""
+    _require_local()
+    out = []
+    for p in sorted(DATA_DIR.glob("*_price.parquet")):
+        t = p.stem[: -len("_price")]
+        try:
+            df_p, df_i = load_price(t), load_inv(t)
+        except Exception as e:
+            print(f"[Local] {t} 파일 읽기 실패: {e}")
+            continue
+        out.append({
+            "ticker": t,
+            "name": ticker_cache.get(t, {}).get("name", ""),
+            "market": ticker_cache.get(t, {}).get("market", ""),
+            "price_end": _last_date_str(df_p),
+            "inv_end": _last_date_str(df_i),
+            "inv_cols": len(df_i.columns),
+        })
+    return out
+
+
+@app.post("/api/local/update")
+def local_update(tickers: str = Query(None), x_local_app: str | None = Header(None)):
+    """수급 일괄 업데이트 시작 (진행 상황은 /api/local/update/status 폴링)"""
+    _require_local()
+    # 사용자 정의 헤더를 요구해 다른 웹페이지가 보내는 단순 POST(CSRF)를 차단한다
+    if x_local_app != "1":
+        raise HTTPException(status_code=403, detail="Forbidden")
+    ticker_list = [t.strip() for t in tickers.split(",") if t.strip()] if tickers else None
+    started = _start_update(ticker_list, trigger="manual")
+    return {"started": started, "running": True}
+
+
+@app.get("/api/local/update/status")
+def local_update_status():
+    _require_local()
+    st = _update_state
+    return {
+        "running": st["running"],
+        "trigger": st["trigger"],
+        "pct": st["pct"],
+        "started_at": st["started_at"],
+        "finished_at": st["finished_at"],
+        "log": st["log"][-300:],
+        "last_update_finished": _read_local_state().get("last_update_finished"),
+        "auto_update": AUTO_UPDATE,
+        "auto_update_due": auto_update_due(),
+        "next_auto_update": next_update_slot(now_kst()).isoformat(),
+    }
+
+
+app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")

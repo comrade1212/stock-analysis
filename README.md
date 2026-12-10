@@ -1,8 +1,93 @@
-# 한국 주식 수급분석 (Railway 배포)
+# 한국 주식 수급분석
 
-FastAPI 기반 수급분석 서비스. Railway(`systemtrading-rest-production.up.railway.app`)에 배포.
+FastAPI 기반 수급분석 프로그램. **내 PC에서 로컬로 실행**(서버비 0원)하거나 Railway에 배포할 수 있다.
+두 방식은 같은 코드(`main.py`, `static/`)를 쓰므로 기능이 동일하다.
 
 ---
+
+## 💻 로컬 실행 (서버 없이 내 PC에서)
+
+### 실행 방법 (셋 중 하나)
+
+| 방법 | 대상 | 절차 |
+|---|---|---|
+| **A. 실행파일** | Windows, 파이썬 미설치 | GitHub → **Actions** → "로컬 실행파일 빌드 (Windows)" → 최근 성공 실행 → 하단 **Artifacts** 의 `StockSupply-windows` 다운로드 → 압축 해제 → `StockSupply.exe` 더블클릭 |
+| **B. 실행 스크립트** | 파이썬 3.10+ 설치됨 | 저장소를 내려받아 Windows는 `start.bat`, macOS는 `start.command` 더블클릭 (Linux: `./start.sh`). 최초 1회 `.venv` 생성 + 패키지 설치(수 분) |
+| **C. 직접 실행** | 개발자 | `pip install -r requirements.txt` → `python local_app.py` |
+
+실행하면 콘솔 창이 뜨고 브라우저가 `http://127.0.0.1:8000` 으로 자동으로 열린다. **종료는 콘솔 창을 닫으면 된다.**
+이미 실행 중일 때 다시 실행하면 새로 띄우지 않고 기존 화면만 연다.
+
+> 실행파일(A)은 코드 서명이 없어 처음 실행 시 "Windows의 PC 보호" 경고가 뜬다 → **추가 정보 → 실행**.
+> `C:\Program Files` 처럼 쓰기 권한이 없는 곳이 아니라 바탕화면·문서 등에 압축을 풀 것.
+
+### 서버 버전과 동일한 기능
+
+| 기능 | 서버(Railway) | 로컬 |
+|---|---|---|
+| 종목 검색 (이름/코드) | ✅ | ✅ + 6자리 코드 직접 조회, 종목 목록 디스크 캐시 |
+| 수급분석표 · 분산비율 · 누적수급 · 가격/거래량 · 일별 데이터 | ✅ | ✅ (동일 화면) |
+| 전체 이력 다운로드 (SSE 진행률) | ✅ | ✅ |
+| 조회 시 증분 업데이트 | ✅ | ✅ |
+| 일일 수급 일괄 업데이트 | GitHub Actions cron (평일 18:40) | **앱이 직접 수행**: 실행 시 + 켜 둔 상태에서 평일 18:40 이후 자동, 화면 버튼으로 수동 |
+| 데이터 저장 위치 | Railway Volume (`DATA_DIR`) | 프로그램 폴더의 `data/` (설정으로 변경 가능) |
+| 비용 | 월 최대 $5 | 0원 |
+
+로컬 전용으로 추가된 것: 화면 상단 **"💾 내 PC 저장 종목"** 패널(저장 종목 목록·마지막 날짜, 일괄 업데이트 진행 로그).
+차트 라이브러리(Chart.js)와 CSS를 `static/vendor/` 에 포함해 인터넷 CDN 없이도 화면이 뜬다.
+
+### 설정 (`settings.ini`)
+
+최초 실행 시 `settings.example.ini` 가 `settings.ini` 로 복사된다. 메모장으로 고친 뒤 재실행하면 반영된다.
+
+| 섹션 | 키 | 기본값 | 의미 |
+|---|---|---|---|
+| `[app]` | `port` | 8000 | 사용 중이면 다음 빈 포트 자동 사용 |
+| | `open_browser` | true | 실행 시 브라우저 자동 열기 |
+| | `data_dir` | (비움 = `./data`) | 데이터 폴더 |
+| `[update]` | `auto_update` | true | 장 마감 후 자동 수급 업데이트 |
+| | `auto_update_time` | 18:40 | 기준 시각 (KST, 평일) |
+| `[krx]` | `id`, `pw` | (비움) | KRX 정보데이터시스템 계정 (선택) |
+
+명령줄 옵션: `--port 8080`, `--no-browser`, `--no-auto-update`, `--selftest`(기동 점검 후 종료).
+
+### KRX 계정과 투자주체 수
+
+`pykrx` 1.2 이상은 KRX 데이터 조회에 **로그인이 필요**하다(환경변수 `KRX_ID`/`KRX_PW`).
+
+- **계정 미설정(기본)**: KRX 호출을 아예 생략하고 Naver 기준 **기관·외국인** 2개 투자주체를 쓴다. 서버 버전에서 KRX 호출이 실패할 때 쓰던 Naver 폴백과 같은 데이터다.
+- **계정 설정**: `settings.ini` 의 `[krx]` 에 data.krx.co.kr 계정을 넣으면 금융투자·보험·투신·사모·은행·연기금 등 **13개 투자주체** 상세 수급을 받는다. 기존 Naver 2컬럼 파일은 업데이트 시 13컬럼 체계로 자동 확장된다.
+- `settings.ini` 에는 비밀번호가 평문으로 저장되며 `.gitignore` 로 커밋에서 제외된다.
+- 이전 버전의 일괄 업데이트는 Naver 폴백 시 기관 수급을 `기관계`(기존 행)/`기관`(새 행) 두 컬럼으로 쪼개 저장하는 버그가 있었다. 수정했으며, 이미 쪼개진 파일은 읽을 때 `기관계` 하나로 자동 합산된다.
+
+### 자동 업데이트 규칙
+
+- 기준: **가장 최근의 평일 18:40(KST)** 이후에 전체 업데이트를 한 적이 없으면 실행 → 서버 cron 과 같은 시점의 데이터
+- 앱을 켤 때 확인하고, 켜 둔 동안 10분마다 확인
+- 전 종목이 실패(네트워크 끊김 등)하면 완료로 기록하지 않고 1시간 뒤 재시도
+- 마지막 완료 시각은 `data/local_state.json` 에 저장
+- 화면 없이 업데이트만 돌리고 싶으면 기존 `python update_db.py` 도 그대로 쓸 수 있다
+
+### 서버(Railway)를 내릴 때 정리할 것
+
+1. **GitHub Actions 일일 업데이트 끄기**: 저장소 → Actions → "수급 데이터 일일 업데이트" → `⋯` → **Disable workflow**
+   (끄지 않으면 매일 서버 호출이 실패하며 알림 메일이 온다. 슬립 중인 서버를 깨워 과금시키는 것도 이 워크플로다)
+2. Railway 서비스 삭제 또는 Hard Limit 유지
+3. 서버 Volume 의 데이터는 옮길 필요 없음 — 로컬에서 종목별 **[⬇ 전체 이력 다운로드]** 를 누르면 상장 이후 전체 이력이 다시 저장된다
+
+### 로컬 실행파일 빌드 (직접 빌드할 때)
+
+```bash
+pip install -r requirements.txt pyinstaller
+pyinstaller packaging/stock_supply.spec --noconfirm
+dist/StockSupply/StockSupply --selftest   # Windows: dist\StockSupply\StockSupply.exe --selftest
+```
+
+`v*` 태그(예: `v1.0.0`)를 푸시하면 워크플로가 GitHub Releases 에 `StockSupply-windows.zip` 을 첨부한다.
+
+---
+
+# 부록: Railway 서버 배포 (기존)
 
 ## 💰 Railway 비용 구조와 월 $5 이내로 유지하는 방법
 
@@ -114,10 +199,17 @@ GitHub Actions 탭에서 **"수급 데이터 일일 업데이트"** 워크플로
 ## 구조
 
 ```
-main.py          FastAPI 서버 (검색/조회/다운로드/수급 업데이트 API + 정적 프런트)
-update_db.py     로컬 일괄 업데이트 스크립트
-cron_trigger.py  외부 cron에서 update-all 을 호출하는 헬퍼 (Actions 워크플로가 동일 역할)
-railway.json     Railway 배포 설정 (앱 슬립 포함)
-render.yaml      Render 전용 설정 (Railway에서는 사용되지 않음)
-static/          프런트엔드
+main.py               FastAPI 앱 (검색/조회/다운로드/수급 업데이트 API + 정적 프런트). LOCAL_MODE=1 이면 로컬 모드
+local_app.py          로컬 실행기 (설정 로드, 127.0.0.1 서버 기동, 브라우저 열기)
+settings.example.ini  로컬 설정 템플릿 (최초 실행 시 settings.ini 로 복사)
+start.bat / start.command / start.sh   로컬 실행 스크립트 (Windows / macOS / Linux)
+packaging/            PyInstaller 빌드 정의 + 실행파일 동봉 안내문
+update_db.py          로컬 일괄 업데이트 스크립트 (CLI)
+cron_trigger.py       외부 cron에서 update-all 을 호출하는 헬퍼 (Actions 워크플로가 동일 역할)
+railway.json          Railway 배포 설정 (앱 슬립 포함)
+render.yaml           Render 전용 설정 (Railway에서는 사용되지 않음)
+static/               프런트엔드 (static/vendor/ 에 Chart.js·CSS 포함)
+.github/workflows/
+  supply-update.yml     서버용 일일 수급 업데이트 cron
+  build-local-app.yml   Windows 실행파일 빌드
 ```

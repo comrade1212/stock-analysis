@@ -4,8 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>한국 주식 수급분석</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <!-- 로컬 실행 시 인터넷 CDN 없이도 동작하도록 저장소에 포함 (static/vendor/README.md 참고) -->
+  <link rel="stylesheet" href="/vendor/tailwind.css" />
+  <script src="/vendor/chart.umd.min.js"></script>
   <style>
     body { background:#0f172a; color:#e2e8f0; }
     .card { background:#1e293b; border:1px solid #334155; border-radius:12px; padding:16px; }
@@ -34,7 +35,8 @@
 
 <!-- 헤더 -->
 <div class="px-6 py-4" style="background:linear-gradient(135deg,#1e3a5f 0%,#0f172a 100%);border-bottom:1px solid #334155;">
-  <h1 class="text-2xl font-bold text-white">📊 한국 주식 수급분석</h1>
+  <h1 class="text-2xl font-bold text-white">📊 한국 주식 수급분석
+    <span id="localBadge" class="hidden align-middle ml-2 text-xs px-2 py-0.5 rounded font-bold" style="background:#064e3b;color:#6ee7b7">💻 내 PC 실행</span></h1>
   <p class="text-blue-300 text-sm mt-1">개인 · 외국인 · 기관계 · 투신 · 은행 · 보험 · 연기금 · 사모펀드 전체 수급 추적</p>
 </div>
 
@@ -46,6 +48,28 @@
          style="background:#1e293b;border:1px solid #334155;"></div>
   </div>
   <p id="cacheNote" class="text-xs text-slate-500 mt-2 text-center">종목 목록 로딩 중...</p>
+</div>
+
+<!-- 로컬 데이터 관리 (내 PC 실행 시에만 표시) -->
+<div id="localPanel" class="hidden max-w-2xl mx-auto px-4 mt-4">
+  <div class="card">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h3 class="font-bold text-white">💾 내 PC 저장 종목 <span id="lpCount" class="text-slate-400 text-sm font-normal"></span></h3>
+        <p id="lpStatus" class="text-xs text-slate-400 mt-1"></p>
+      </div>
+      <div class="flex gap-2">
+        <button id="lpToggle" class="tab-btn" onclick="toggleLocalList()">목록 보기</button>
+        <button id="lpUpdateBtn" class="tab-btn active" onclick="startLocalUpdate()">🔄 전체 수급 업데이트</button>
+      </div>
+    </div>
+    <div id="lpProgress" class="hidden mt-3">
+      <div class="flex justify-between text-xs text-slate-400 mb-1"><span id="lpProgLabel"></span><span id="lpPct"></span></div>
+      <div class="bar-wrap"><div id="lpBar" class="bar-fill" style="width:0%;background:#3b82f6"></div></div>
+      <div id="lpLog" class="text-xs text-slate-400 mt-2 max-h-32 overflow-y-auto"></div>
+    </div>
+    <div id="lpList" class="hidden mt-3 max-h-72 overflow-y-auto"></div>
+  </div>
 </div>
 
 <!-- 로딩 -->
@@ -185,7 +209,8 @@ async function pollCache() {
   try {
     const d = await (await fetch('/api/cache-status')).json();
     const el = document.getElementById('cacheNote');
-    if (d.ready) el.textContent = `KOSPI/KOSDAQ 종목 ${d.count.toLocaleString()}개 로드 완료`;
+    if (d.ready && d.count === 0) el.textContent = '종목 목록을 불러오지 못했습니다 (KRX 응답 없음) · 6자리 종목코드로 바로 조회할 수 있습니다';
+    else if (d.ready) el.textContent = `KOSPI/KOSDAQ 종목 ${d.count.toLocaleString()}개 로드 완료`;
     else { el.textContent = `로딩 중... (${d.count}개)`; setTimeout(pollCache, 3000); }
   } catch { setTimeout(pollCache, 5000); }
 }
@@ -202,31 +227,143 @@ inp.addEventListener('input', () => {
   timer = setTimeout(() => doSearch(q), 300);
 });
 document.addEventListener('click', e => { if (!inp.contains(e.target) && !drop.contains(e.target)) drop.classList.add('hidden'); });
+// Enter: 6자리 코드면 바로 조회, 아니면 첫 검색 결과 선택
+inp.addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  const q = inp.value.trim().toUpperCase();
+  if (isCode(q)) { clearTimeout(timer); loadStock(q); return; }
+  const first = drop.querySelector('.drop-item[data-ticker]');
+  if (first) loadStock(first.dataset.ticker);
+});
+
+// 종목코드: 6자리 (숫자 또는 신규 영문 혼합 코드)
+const isCode = q => /^[0-9][0-9A-Z]{5}$/.test(q);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 async function doSearch(q) {
-  const list = await (await fetch(`/api/search?q=${encodeURIComponent(q)}`)).json();
-  drop.innerHTML = list.length
-    ? list.map(x => `<div class="drop-item" onclick="loadStock('${x.ticker}')">
-        <span class="font-semibold text-white">${x.name}</span>
-        <span class="text-slate-400 text-xs">${x.ticker} · ${x.market}</span>
-       </div>`).join('')
-    : '<div class="drop-item text-slate-400">검색 결과 없음</div>';
+  let list = [];
+  try {
+    const r = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+    if (r.ok) { const j = await r.json(); if (Array.isArray(j)) list = j; }
+  } catch {}
+  let html = list.map(x => `<div class="drop-item" data-ticker="${esc(x.ticker)}" onclick="loadStock('${esc(x.ticker)}')">
+        <span class="font-semibold text-white">${esc(x.name)}</span>
+        <span class="text-slate-400 text-xs">${esc(x.ticker)} · ${esc(x.market)}</span>
+       </div>`).join('');
+  const code = q.toUpperCase();
+  if (isCode(code) && !list.some(x => x.ticker === code)) {
+    html = `<div class="drop-item" data-ticker="${code}" onclick="loadStock('${code}')">
+        <span class="font-semibold text-white">${code} 코드로 바로 조회</span>
+        <span class="text-slate-400 text-xs">종목 목록에 없어도 조회</span>
+       </div>` + html;
+  }
+  drop.innerHTML = html || '<div class="drop-item text-slate-400">검색 결과 없음 · 6자리 종목코드를 입력하면 바로 조회할 수 있습니다</div>';
   drop.classList.remove('hidden');
 }
 
-async function loadStock(ticker) {
+async function loadStock(ticker, quiet = false) {
   drop.classList.add('hidden');
-  document.getElementById('loading').classList.remove('hidden');
-  document.getElementById('main').classList.add('hidden');
+  if (!quiet) {
+    document.getElementById('loading').classList.remove('hidden');
+    document.getElementById('main').classList.add('hidden');
+  }
   try {
-    const r = await fetch(`/api/stock/${ticker}`);
+    const r = await fetch(`/api/stock/${encodeURIComponent(ticker)}`);
     if (!r.ok) throw new Error((await r.json()).detail || '오류');
     SD = await r.json();
     inp.value = `${SD.name} (${SD.ticker})`;
     renderAll();
-  } catch(e) { alert('오류: ' + e.message); }
+    if (CFG.local) refreshLocalList();
+  } catch(e) { if (!quiet) alert('오류: ' + e.message); }
   finally { document.getElementById('loading').classList.add('hidden'); }
 }
+
+// ─── 로컬 실행 전용: 저장 종목 목록 / 수급 일괄 업데이트 ───
+let CFG = { local: false };
+let updTimer = null, updWasRunning = false;
+
+async function initLocal() {
+  try { CFG = await (await fetch('/api/config')).json(); } catch { return; }
+  if (!CFG.local) return;
+  document.getElementById('localBadge').classList.remove('hidden');
+  document.getElementById('localPanel').classList.remove('hidden');
+  refreshLocalList();
+  pollUpdateStatus();
+}
+
+async function refreshLocalList() {
+  let list = [];
+  try { list = await (await fetch('/api/local/tickers')).json(); } catch { return; }
+  document.getElementById('lpCount').textContent = `(${list.length}개)`;
+  const box = document.getElementById('lpList');
+  if (!list.length) {
+    box.innerHTML = '<p class="text-sm text-slate-400 py-2">저장된 종목이 없습니다. 종목을 조회한 뒤 [⬇ 전체 이력 다운로드]를 누르면 내 PC에 저장되고, 이후 자동 업데이트 대상이 됩니다.</p>';
+    return;
+  }
+  let h = '<table><thead><tr><th style="text-align:left">종목</th><th>가격 최종일</th><th>수급 최종일</th><th>투자주체</th></tr></thead><tbody>';
+  list.forEach(x => {
+    const stale = x.inv_end && x.price_end && x.inv_end < x.price_end;
+    h += `<tr style="cursor:pointer" onclick="loadStock('${esc(x.ticker)}')">
+      <td>${esc(x.name || '-')} <span class="text-slate-400 text-xs">${esc(x.ticker)}</span></td>
+      <td>${esc(x.price_end || '-')}</td>
+      <td style="${stale ? 'color:#fbbf24' : ''}">${esc(x.inv_end || '-')}</td>
+      <td>${x.inv_cols}개</td></tr>`;
+  });
+  box.innerHTML = h + '</tbody></table>';
+}
+
+function toggleLocalList() {
+  const box = document.getElementById('lpList');
+  const show = box.classList.contains('hidden');
+  box.classList.toggle('hidden', !show);
+  document.getElementById('lpToggle').textContent = show ? '목록 닫기' : '목록 보기';
+  if (show) refreshLocalList();
+}
+
+const fT = iso => iso ? iso.slice(0, 16).replace('T', ' ') : '-';
+
+async function pollUpdateStatus() {
+  clearTimeout(updTimer);
+  let s;
+  try { s = await (await fetch('/api/local/update/status')).json(); }
+  catch { updTimer = setTimeout(pollUpdateStatus, 5000); return; }
+
+  const auto = s.auto_update ? `자동 업데이트: 평일 ${CFG.auto_update_time} 이후 (다음 ${fT(s.next_auto_update).slice(5)})` : '자동 업데이트 꺼짐';
+  document.getElementById('lpStatus').textContent = `마지막 전체 업데이트: ${fT(s.last_update_finished)} · ${auto}`;
+
+  const btn = document.getElementById('lpUpdateBtn');
+  btn.disabled = s.running;
+  btn.style.opacity = s.running ? '0.5' : '1';
+  btn.textContent = s.running ? '⏳ 업데이트 중...' : '🔄 전체 수급 업데이트';
+
+  if (s.running || s.log.length) {
+    document.getElementById('lpProgress').classList.remove('hidden');
+    const label = s.running ? `${s.trigger === 'auto' ? '자동' : '수동'} 업데이트 진행 중` : `업데이트 종료 (${fT(s.finished_at)})`;
+    document.getElementById('lpProgLabel').textContent = label;
+    document.getElementById('lpPct').textContent = (s.pct ?? 0) + '%';
+    document.getElementById('lpBar').style.width = (s.pct ?? 0) + '%';
+    const log = document.getElementById('lpLog');
+    log.innerHTML = s.log.map(m => `<div>${esc(m)}</div>`).join('');
+    log.scrollTop = log.scrollHeight;
+  }
+
+  if (updWasRunning && !s.running) {
+    // 방금 끝남: 목록 갱신 + 보고 있던 종목 조용히 다시 불러오기
+    refreshLocalList();
+    if (SD) loadStock(SD.ticker, true);
+  }
+  updWasRunning = s.running;
+  updTimer = setTimeout(pollUpdateStatus, s.running ? 1000 : 60000);
+}
+
+async function startLocalUpdate() {
+  try {
+    const r = await fetch('/api/local/update', { method: 'POST', headers: { 'X-Local-App': '1' } });
+    if (!r.ok) throw new Error((await r.json()).detail || r.status);
+  } catch (e) { alert('업데이트 시작 실패: ' + e.message); return; }
+  pollUpdateStatus();
+}
+initLocal();
 
 function renderAll() {
   const d = SD.data, last = d[d.length-1];
@@ -315,7 +452,7 @@ function renderSupplyTable() {
     document.getElementById('supplyBody').innerHTML =
       `<tr><td colspan="7" class="text-center text-slate-400 py-8">
         ⚠️ 수급 데이터를 가져올 수 없습니다.<br>
-        잠시 후 다시 시도하거나 Render.com 배포 서버에서 확인하세요.
+        네트워크 연결을 확인한 뒤 잠시 후 다시 시도하세요.
       </td></tr>`;
     if (label) label.textContent = '';
     return;
@@ -472,7 +609,7 @@ const pBtn = (p,t) => `<button onclick="renderDailyTable(${p})" class="px-3 py-1
 function showTab(name) {
   ['supply','distchart','cumchart','pricechart','daily'].forEach(t =>
     document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== name));
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.tab-btn[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
 }
 
 // 공통 차트 옵션 (다크 테마)

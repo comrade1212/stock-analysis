@@ -5,3 +5,9 @@ __pycache__/
 .venv/
 venv/
 data/
+# 로컬 실행 설정 (KRX 계정이 평문으로 들어갈 수 있음)
+settings.ini
+*.tmp
+# PyInstaller 산출물
+build/
+dist/

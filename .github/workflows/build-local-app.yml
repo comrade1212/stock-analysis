@@ -1,0 +1,76 @@
+# 파이썬 설치 없이 더블클릭으로 실행되는 Windows 실행파일(StockSupply.exe)을 빌드한다.
+# 결과물: Actions 실행 페이지 하단 Artifacts 의 "StockSupply-windows" (zip)
+#         v* 태그를 푸시하면 GitHub Releases 에도 StockSupply-windows.zip 첨부
+# 공개 저장소는 GitHub Actions 사용료가 없다.
+name: 로컬 실행파일 빌드 (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    tags: ["v*"]          # 태그 푸시는 아래 paths 필터와 무관하게 항상 실행됨
+    paths:
+      - main.py
+      - local_app.py
+      - requirements.txt
+      - settings.example.ini
+      - static/**
+      - packaging/**
+      - .github/workflows/build-local-app.yml
+
+permissions:
+  contents: write   # 태그 빌드 시 릴리스에 zip 첨부
+
+concurrency:
+  group: build-local-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: 패키지 설치
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: 실행파일 빌드
+        run: pyinstaller packaging/stock_supply.spec --noconfirm
+
+      # 빌드된 exe 를 실제로 띄워 API·화면이 응답하는지 확인 (누락된 모듈/리소스 검출)
+      - name: 실행 점검 (selftest)
+        run: dist\StockSupply\StockSupply.exe --selftest
+
+      - name: 배포 폴더 정리
+        shell: pwsh
+        run: |
+          # selftest 가 만든 개인 설정/데이터는 배포물에서 제외
+          Remove-Item dist/StockSupply/settings.ini -Force -ErrorAction SilentlyContinue
+          Remove-Item dist/StockSupply/data -Recurse -Force -ErrorAction SilentlyContinue
+          Copy-Item packaging/README.txt dist/StockSupply/README.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StockSupply-windows
+          path: dist/StockSupply
+          retention-days: 30
+
+      - name: 릴리스용 zip
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: Compress-Archive -Path dist/StockSupply -DestinationPath StockSupply-windows.zip
+
+      - name: 릴리스 첨부
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: StockSupply-windows.zip

@@ -269,6 +269,12 @@ def update_ticker(ticker: str, session: requests.Session, gap_only: bool = False
 def _align_columns(new_df: pd.DataFrame, ref_df: pd.DataFrame) -> pd.DataFrame:
     """새 데이터 컬럼을 기존 df 컬럼에 맞춤 (없는 컬럼은 0으로 채움)"""
     ref_cols = list(ref_df.columns)
+    # 기관 컬럼 이름 체계(Naver '기관' / KRX '기관계')를 기존 파일 쪽에 맞춘다.
+    # 맞추지 않으면 기관 수급이 두 컬럼으로 쪼개져 저장된다.
+    if "기관계" in ref_cols and "기관" in new_df.columns and "기관계" not in new_df.columns:
+        new_df = new_df.rename(columns={"기관": "기관계"})
+    elif "기관" in ref_cols and "기관계" in new_df.columns and "기관" not in new_df.columns:
+        new_df = new_df.rename(columns={"기관계": "기관"})
     for col in ref_cols:
         if col not in new_df.columns:
             new_df = new_df.copy()
