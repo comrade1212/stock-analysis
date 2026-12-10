@@ -29,15 +29,54 @@
     @keyframes spin { to { transform:rotate(360deg); } }
     .bar-wrap { width:100%; background:#334155; border-radius:99px; height:6px; overflow:hidden; margin-top:2px; }
     .bar-fill { height:6px; border-radius:99px; transition:width .5s; }
+    input[type=checkbox] { width:auto; padding:0; accent-color:#3b82f6; }
+    .modal-input { padding:10px 12px; font-size:.95rem; margin-bottom:8px; }
+    .seg { display:inline-flex; border:1px solid #334155; border-radius:8px; overflow:hidden; }
+    .seg button { background:#0f172a; color:#94a3b8; padding:4px 12px; font-size:.75rem; font-weight:600; border:none; cursor:pointer; }
+    .seg button.on { background:#3b82f6; color:#fff; }
+    .seg button:disabled { opacity:.35; cursor:not-allowed; }
+    .tag { font-size:.72rem; padding:2px 8px; border-radius:6px; font-weight:700; white-space:nowrap; }
+    tr.live td { color:#94a3b8; font-style:italic; }
   </style>
 </head>
 <body>
 
 <!-- 헤더 -->
-<div class="px-6 py-4" style="background:linear-gradient(135deg,#1e3a5f 0%,#0f172a 100%);border-bottom:1px solid #334155;">
-  <h1 class="text-2xl font-bold text-white">📊 한국 주식 수급분석
-    <span id="localBadge" class="hidden align-middle ml-2 text-xs px-2 py-0.5 rounded font-bold" style="background:#064e3b;color:#6ee7b7">💻 내 PC 실행</span></h1>
-  <p class="text-blue-300 text-sm mt-1">개인 · 외국인 · 기관계 · 투신 · 은행 · 보험 · 연기금 · 사모펀드 전체 수급 추적</p>
+<div class="px-6 py-4 flex flex-wrap items-center justify-between gap-3" style="background:linear-gradient(135deg,#1e3a5f 0%,#0f172a 100%);border-bottom:1px solid #334155;">
+  <div>
+    <h1 class="text-2xl font-bold text-white">📊 한국 주식 수급분석
+      <span id="localBadge" class="hidden align-middle ml-2 text-xs px-2 py-0.5 rounded font-bold" style="background:#064e3b;color:#6ee7b7">💻 내 PC 실행</span></h1>
+    <p class="text-blue-300 text-sm mt-1">개인 · 외국인 · 기관계 · 금융투자 · 보험 · 투신 · 사모 · 은행 · 기타금융 · 연기금 · 기타법인 · 기타외국인 (KRX 12개 투자주체)</p>
+  </div>
+  <div id="krxHeader" class="hidden items-center gap-2">
+    <span id="krxBadge" class="tag"></span>
+    <button class="tab-btn" onclick="openKrx()">🔑 KRX 계정</button>
+  </div>
+</div>
+
+<!-- KRX 계정 (내 PC 실행 시) -->
+<div id="krxModal" class="hidden fixed inset-0 z-50 items-center justify-center px-4" style="background:rgba(2,6,23,.7)">
+  <div class="card w-full max-w-md">
+    <div class="flex items-center justify-between mb-2">
+      <h3 class="font-bold text-white text-lg">🔑 KRX 계정</h3>
+      <button onclick="closeKrx()" class="text-slate-400 text-lg" style="background:none;border:none;cursor:pointer">✕</button>
+    </div>
+    <p class="text-xs text-slate-400 mb-3">KRX 정보데이터시스템(data.krx.co.kr) 계정으로 로그인하면 12개 투자주체의 순매수 <b>수량(주)·금액(원)</b>을 받습니다.
+      계정이 없으면 data.krx.co.kr 에서 무료로 회원가입하세요. 로그인하지 않으면 Naver 기관계·외국인 2개만 받습니다.</p>
+    <div id="krxState" class="text-sm mb-3"></div>
+    <input id="krxId" class="modal-input" placeholder="KRX 아이디" autocomplete="username" />
+    <input id="krxPw" class="modal-input" type="password" placeholder="비밀번호" autocomplete="current-password" />
+    <label class="flex items-center gap-2 text-xs text-slate-400"><input id="krxSave" type="checkbox" checked />
+      이 PC의 settings.ini 에 저장 (다음 실행부터 자동 로그인 · 비밀번호가 평문으로 저장됨)</label>
+    <div class="flex flex-wrap gap-2 mt-3">
+      <button id="krxLoginBtn" class="tab-btn active" onclick="krxLogin()">로그인</button>
+      <button class="tab-btn" onclick="krxTest()">연결 테스트</button>
+      <button class="tab-btn" onclick="krxLogout()">로그아웃</button>
+    </div>
+    <label class="flex items-center gap-2 text-xs text-slate-400 mt-2"><input id="krxForget" type="checkbox" />
+      로그아웃할 때 settings.ini 에 저장된 계정도 지우기</label>
+    <div id="krxMsg" class="text-sm mt-3"></div>
+  </div>
 </div>
 
 <!-- 검색 -->
@@ -88,6 +127,9 @@
       <span id="sTicker" class="ml-2 text-slate-400 text-sm"></span>
       <span id="sMarket" class="ml-2 text-xs px-2 py-0.5 rounded font-bold"></span>
       <span id="sCacheTag" class="ml-2 text-xs px-2 py-0.5 rounded hidden" style="background:#064e3b;color:#6ee7b7">💾 로컬캐시</span>
+      <span id="sSrcTag" class="ml-2 tag hidden"></span>
+      <span id="sLiveTag" class="ml-2 tag hidden" style="background:#422006;color:#fbbf24"></span>
+      <div id="sNotice" class="hidden text-xs mt-2" style="color:#fbbf24"></div>
     </div>
     <div class="ml-auto flex flex-wrap gap-6 items-center text-right">
       <div><div class="text-xs text-slate-500">현재가</div><div id="sPrice" class="text-xl font-bold text-white"></div></div>
@@ -97,7 +139,7 @@
       <button id="dlBtn" onclick="startDownload()"
         class="px-4 py-2 rounded-lg text-sm font-bold transition-all"
         style="background:#1d4ed8;color:#fff;border:none;cursor:pointer">
-        ⬇ 전체 이력 다운로드
+        ⬇ 10년 이력 다운로드
       </button>
     </div>
   </div>
@@ -105,7 +147,7 @@
   <!-- 다운로드 진행 패널 -->
   <div id="dlPanel" class="hidden card mb-4" style="border-color:#1d4ed8">
     <div class="flex items-center justify-between mb-3">
-      <h3 class="font-bold text-blue-300">📥 전체 이력 다운로드</h3>
+      <h3 class="font-bold text-blue-300">📥 이력 다운로드</h3>
       <span id="dlPct" class="text-blue-400 font-bold text-sm"></span>
     </div>
     <div class="bar-wrap mb-3" style="height:8px;background:#1e3a5f">
@@ -153,7 +195,10 @@
       </div>
     </div>
     <div class="card">
-      <h3 class="font-bold text-white mb-3">최근 20영업일 투자주체별 순매수</h3>
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h3 class="font-bold text-white">최근 20영업일 투자주체별 순매수</h3>
+        <div class="seg"><button data-unit="vol" onclick="setUnit('vol')">수량(주)</button><button data-unit="val" onclick="setUnit('val')">금액(원)</button></div>
+      </div>
       <div class="overflow-x-auto" id="recent10"></div>
     </div>
   </div>
@@ -170,7 +215,10 @@
   <!-- ③ 누적수급 차트 -->
   <div id="tab-cumchart" class="hidden">
     <div class="card">
-      <h3 class="font-bold text-white text-lg mb-3">투자주체별 누적순매수 (억원)</h3>
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h3 id="cumTitle" class="font-bold text-white text-lg">투자주체별 누적순매수</h3>
+        <div class="seg"><button data-unit="vol" onclick="setUnit('vol')">수량(주)</button><button data-unit="val" onclick="setUnit('val')">금액(원)</button></div>
+      </div>
       <canvas id="cumChart" height="70"></canvas>
     </div>
   </div>
@@ -186,9 +234,9 @@
   <!-- ⑤ 일별 데이터 -->
   <div id="tab-daily" class="hidden">
     <div class="card">
-      <div class="flex justify-between items-center mb-3">
+      <div class="flex flex-wrap justify-between items-center gap-2 mb-3">
         <h3 class="font-bold text-white">일별 시세 및 수급</h3>
-        <span id="totalRows" class="text-sm text-slate-400"></span>
+        <div class="flex items-center gap-3"><div class="seg"><button data-unit="vol" onclick="setUnit('vol')">수량(주)</button><button data-unit="val" onclick="setUnit('val')">금액(원)</button></div><span id="totalRows" class="text-sm text-slate-400"></span></div>
       </div>
       <div id="dailyTable" class="overflow-x-auto"></div>
       <div id="pagination" class="flex justify-center gap-1 mt-4 flex-wrap"></div>
@@ -200,6 +248,7 @@
 <script>
 let SD = null; // stockData
 let charts = {};
+let UNIT = 'vol', UNIT_PREF = null;   // 순매수 표시 단위: vol=수량(주), val=금액(원)
 let curPage = 1;
 const PAGE = 50;
 const COLORS = ['#f87171','#60a5fa','#34d399','#fbbf24','#a78bfa','#f472b6','#38bdf8','#fb923c','#4ade80','#e879f9','#facc15','#94a3b8'];
@@ -269,8 +318,14 @@ async function loadStock(ticker, quiet = false) {
   }
   try {
     const r = await fetch(`/api/stock/${encodeURIComponent(ticker)}`);
-    if (!r.ok) throw new Error((await r.json()).detail || '오류');
+    if (!r.ok) { let m = r.status; try { m = (await r.json()).detail || m; } catch {} throw new Error(m); }
     SD = await r.json();
+    if (SD.table) {   // columns + data(2차원 배열) → 행 객체 배열
+      const cols = SD.table.columns;
+      SD.data = SD.table.data.map(row => { const o = {}; for (let i = 0; i < cols.length; i++) o[cols[i]] = row[i]; return o; });
+      delete SD.table;
+    }
+    UNIT = SD.has_value ? (UNIT_PREF || 'val') : 'vol';
     inp.value = `${SD.name} (${SD.ticker})`;
     renderAll();
     if (CFG.local) refreshLocalList();
@@ -287,8 +342,81 @@ async function initLocal() {
   if (!CFG.local) return;
   document.getElementById('localBadge').classList.remove('hidden');
   document.getElementById('localPanel').classList.remove('hidden');
+  const kh = document.getElementById('krxHeader');
+  kh.classList.remove('hidden'); kh.classList.add('flex');
+  refreshKrx();
   refreshLocalList();
   pollUpdateStatus();
+}
+
+// ─── KRX 계정 ───
+let KRX = {};
+async function refreshKrx() {
+  try { KRX = await (await fetch('/api/krx/status')).json(); } catch { return; }
+  const b = document.getElementById('krxBadge');
+  if (KRX.logged_in) { b.textContent = `KRX 로그인됨 · ${KRX.user || ''}`; b.style.cssText = 'background:#064e3b;color:#6ee7b7'; }
+  else if (KRX.login_pending) { b.textContent = 'KRX 로그인 중...'; b.style.cssText = 'background:#1e3a5f;color:#93c5fd'; setTimeout(refreshKrx, 2000); }
+  else { b.textContent = 'KRX 미로그인 · Naver 2개 주체'; b.style.cssText = 'background:#422006;color:#fbbf24'; }
+  const st = document.getElementById('krxState');
+  if (st) {
+    const lines = [];
+    lines.push(KRX.logged_in ? `✅ 로그인됨 (${esc(KRX.user || '')})` : '⚪ 로그인 안 됨');
+    if (KRX.saved) lines.push('💾 settings.ini 에 계정 저장됨');
+    if (KRX.auth_failed) lines.push('<span style="color:#f87171">마지막 로그인 실패: 아이디/비밀번호 확인</span>');
+    else if (KRX.last_error) lines.push(`<span style="color:#fbbf24">최근 오류: ${esc(KRX.last_error)}</span>`);
+    if (KRX.last_ok) lines.push(`<span class="text-slate-400">최근 KRX 수신: ${fT(KRX.last_ok)}</span>`);
+    st.innerHTML = lines.join('<br>');
+    if (KRX.user && !document.getElementById('krxId').value) document.getElementById('krxId').value = KRX.user;
+  }
+}
+function openKrx() {
+  const m = document.getElementById('krxModal');
+  m.classList.remove('hidden'); m.classList.add('flex');
+  document.getElementById('krxMsg').textContent = '';
+  refreshKrx();
+  setTimeout(() => document.getElementById(document.getElementById('krxId').value ? 'krxPw' : 'krxId').focus(), 50);
+}
+function closeKrx() {
+  const m = document.getElementById('krxModal');
+  m.classList.add('hidden'); m.classList.remove('flex');
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeKrx(); });
+document.getElementById('krxPw').addEventListener('keydown', e => { if (e.key === 'Enter') krxLogin(); });
+function krxMsg(text, ok) {
+  const el = document.getElementById('krxMsg');
+  el.textContent = text;
+  el.style.color = ok === true ? '#6ee7b7' : ok === false ? '#f87171' : '#94a3b8';
+}
+async function krxPost(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: { 'X-Local-App': '1', 'Content-Type': 'application/json' },
+                                body: JSON.stringify(body || {}) });
+  let j = {};
+  try { j = await r.json(); } catch {}
+  if (!r.ok) throw new Error(j.detail || r.status);
+  return j;
+}
+async function krxLogin() {
+  const id = document.getElementById('krxId').value.trim(), pw = document.getElementById('krxPw').value;
+  if (!id || !pw) { krxMsg('아이디와 비밀번호를 입력하세요', false); return; }
+  const btn = document.getElementById('krxLoginBtn');
+  btn.disabled = true; krxMsg('로그인 중...');
+  try {
+    const j = await krxPost('/api/krx/login', { id, pw, save: document.getElementById('krxSave').checked });
+    krxMsg(j.message, j.ok);
+    if (j.ok) { document.getElementById('krxPw').value = ''; pollUpdateStatus(); }
+  } catch (e) { krxMsg('로그인 요청 실패: ' + e.message, false); }
+  finally { btn.disabled = false; refreshKrx(); }
+}
+async function krxTest() {
+  krxMsg('KRX 연결 테스트 중... (삼성전자 최근 2주 조회)');
+  try { const j = await krxPost('/api/krx/test'); krxMsg(j.message, j.ok); }
+  catch (e) { krxMsg('테스트 실패: ' + e.message, false); }
+  refreshKrx();
+}
+async function krxLogout() {
+  try { const j = await krxPost('/api/krx/logout', { forget: document.getElementById('krxForget').checked }); krxMsg(j.message); }
+  catch (e) { krxMsg('로그아웃 실패: ' + e.message, false); }
+  refreshKrx();
 }
 
 async function refreshLocalList() {
@@ -297,17 +425,19 @@ async function refreshLocalList() {
   document.getElementById('lpCount').textContent = `(${list.length}개)`;
   const box = document.getElementById('lpList');
   if (!list.length) {
-    box.innerHTML = '<p class="text-sm text-slate-400 py-2">저장된 종목이 없습니다. 종목을 조회한 뒤 [⬇ 전체 이력 다운로드]를 누르면 내 PC에 저장되고, 이후 자동 업데이트 대상이 됩니다.</p>';
+    box.innerHTML = '<p class="text-sm text-slate-400 py-2">저장된 종목이 없습니다. 종목을 조회한 뒤 [⬇ 10년 이력 다운로드]를 누르면 내 PC에 저장되고, 이후 앱을 켤 때마다 밀린 날짜만 자동으로 받습니다.</p>';
     return;
   }
-  let h = '<table><thead><tr><th style="text-align:left">종목</th><th>가격 최종일</th><th>수급 최종일</th><th>투자주체</th></tr></thead><tbody>';
+  let h = '<table><thead><tr><th style="text-align:left">종목</th><th>가격 최종일</th><th>수급 기간</th><th>투자주체</th></tr></thead><tbody>';
   list.forEach(x => {
     const stale = x.inv_end && x.price_end && x.inv_end < x.price_end;
+    const src = !x.source ? '<span class="text-slate-500">가격만</span>'
+      : x.source === 'krx' ? `KRX ${x.inv_cols}개${x.has_value ? '' : ' (수량만)'}` : `<span style="color:#fbbf24">Naver ${x.inv_cols}개</span>`;
     h += `<tr style="cursor:pointer" onclick="loadStock('${esc(x.ticker)}')">
       <td>${esc(x.name || '-')} <span class="text-slate-400 text-xs">${esc(x.ticker)}</span></td>
       <td>${esc(x.price_end || '-')}</td>
-      <td style="${stale ? 'color:#fbbf24' : ''}">${esc(x.inv_end || '-')}</td>
-      <td>${x.inv_cols}개</td></tr>`;
+      <td style="${stale ? 'color:#fbbf24' : ''}">${x.inv_start ? esc(x.inv_start) + ' ~ ' + esc(x.inv_end) : '-'}</td>
+      <td>${src}</td></tr>`;
   });
   box.innerHTML = h + '</tbody></table>';
 }
@@ -350,6 +480,7 @@ async function pollUpdateStatus() {
   if (updWasRunning && !s.running) {
     // 방금 끝남: 목록 갱신 + 보고 있던 종목 조용히 다시 불러오기
     refreshLocalList();
+    refreshKrx();
     if (SD) loadStock(SD.ticker, true);
   }
   updWasRunning = s.running;
@@ -375,6 +506,19 @@ function renderAll() {
     ? 'background:#1d4ed8;color:#fff' : 'background:#0f766e;color:#fff';
   const ctEl = document.getElementById('sCacheTag');
   ctEl.classList.toggle('hidden', !SD.cached);
+  const SRC = { 'krx': ['KRX 12개 주체 · 저장됨', '#064e3b', '#6ee7b7'], 'naver': ['Naver 2개 주체 · 저장됨', '#422006', '#fbbf24'],
+                'krx-preview': ['미리보기: KRX 최근 1년 (저장 안 됨)', '#1e3a5f', '#93c5fd'],
+                'naver-preview': ['미리보기: Naver 최근 40거래일 (저장 안 됨)', '#1e3a5f', '#93c5fd'] }[SD.source];
+  const sEl = document.getElementById('sSrcTag');
+  sEl.classList.toggle('hidden', !SRC);
+  if (SRC) { sEl.textContent = SRC[0]; sEl.style.cssText = `background:${SRC[1]};color:${SRC[2]}`; }
+  const lEl = document.getElementById('sLiveTag');
+  lEl.classList.toggle('hidden', !SD.live_date);
+  lEl.textContent = SD.live_date ? `${SD.live_date} 장중 가격 (미확정 · 수급은 ${CFG.auto_update_time || '18:40'} 이후 저장)` : '';
+  const nEl = document.getElementById('sNotice');
+  nEl.classList.toggle('hidden', !(SD.notices && SD.notices.length));
+  nEl.textContent = (SD.notices || []).map(n => '⚠️ ' + n).join('  ');
+  document.getElementById('dlBtn').textContent = SD.saved ? '⬇ 다시 다운로드' : `⬇ ${SD.history_years || 10}년 이력 다운로드`;
   document.getElementById('sPrice').textContent = fN(last['종가']) + '원';
   const chg = last['등락률'] ?? 0;
   const chEl = document.getElementById('sChange');
@@ -428,7 +572,7 @@ function startDownload() {
       dlES.close();
       btn.disabled = false;
       btn.style.opacity = '1';
-      btn.textContent = '⬇ 재다운로드';
+      btn.textContent = '⬇ 다시 다운로드';
       // 데이터 자동 새로고침
       setTimeout(() => loadStock(SD.ticker), 800);
     }
@@ -452,12 +596,12 @@ function renderSupplyTable() {
     document.getElementById('supplyBody').innerHTML =
       `<tr><td colspan="7" class="text-center text-slate-400 py-8">
         ⚠️ 수급 데이터를 가져올 수 없습니다.<br>
-        네트워크 연결을 확인한 뒤 잠시 후 다시 시도하세요.
+        네트워크 연결을 확인한 뒤 잠시 후 다시 시도하세요. (KRX 12개 주체는 상단 [🔑 KRX 계정]에서 로그인)
       </td></tr>`;
     if (label) label.textContent = '';
     return;
   }
-  if (label) label.textContent = `투자주체 ${cols.length}개: ${cols.join(' · ')}`;
+  if (label) label.textContent = `투자주체 ${cols.length}개 (${SD.source && SD.source.startsWith('krx') ? 'KRX' : 'Naver'}, 수량 기준): ${cols.join(' · ')}`;
   // 주가선도비중 내림차순 정렬
   const sorted = [...cols].sort((a,b) => (s[b]?.leadership_pct??0)-(s[a]?.leadership_pct??0));
   let html = '';
@@ -487,23 +631,42 @@ function renderSupplyTable() {
   document.getElementById('supplyBody').innerHTML = html;
 }
 
+// 단위 전환 (수량 ↔ 금액)
+function setUnit(u) {
+  if (u === 'val' && !(SD && SD.has_value)) return;
+  UNIT = UNIT_PREF = u;
+  renderRecent10(); renderCumChart(); renderDailyTable(curPage);
+}
+function syncUnitButtons() {
+  document.querySelectorAll('.seg button').forEach(b => {
+    b.classList.toggle('on', b.dataset.unit === UNIT);
+    if (b.dataset.unit === 'val') {
+      b.disabled = !(SD && SD.has_value);
+      b.title = b.disabled ? 'KRX 로그인 후 다운로드한 종목만 금액(원) 수급이 있습니다' : '';
+    }
+  });
+}
+const flowKey = c => UNIT === 'val' ? `금액_${c}` : c;
+const isLive = d => SD.live_date && d.date === SD.live_date;
+function flowCells(d, cols) {
+  if (isLive(d)) return cols.map(() => '<td>미확정</td>').join('');
+  return cols.map(c => { const v = d[flowKey(c)] || 0; return `<td class="${v>0?'pos':v<0?'neg':''}">${fQ(v)}</td>`; }).join('');
+}
+
 // 최근 20일
 function renderRecent10() {
+  syncUnitButtons();
   const cols = SD.inv_cols;
-  if (!cols || !cols.length) return;
+  if (!cols || !cols.length) { document.getElementById('recent10').innerHTML = ''; return; }
   const rows = SD.data.slice(-20).reverse();
-  let h = '<table><thead><tr><th style="text-align:left">날짜</th><th>종가</th>';
+  let h = `<table><thead><tr><th style="text-align:left">날짜</th><th>종가</th>`;
   cols.forEach(c => h += `<th>${c}</th>`);
   h += '</tr></thead><tbody>';
   rows.forEach(d => {
-    h += `<tr><td>${d.date}</td><td>${fN(d['종가'])}</td>`;
-    cols.forEach(c => {
-      const v = d[c]||0;
-      h += `<td class="${v>0?'pos':v<0?'neg':''}">${fQ(v)}</td>`;
-    });
-    h += '</tr>';
+    h += `<tr class="${isLive(d) ? 'live' : ''}"><td>${d.date}${isLive(d) ? ' *' : ''}</td><td>${fN(d['종가'])}</td>${flowCells(d, cols)}</tr>`;
   });
-  document.getElementById('recent10').innerHTML = h + '</tbody></table>';
+  const unit = UNIT === 'val' ? '금액(원)' : '수량(주)';
+  document.getElementById('recent10').innerHTML = h + `</tbody></table><p class="text-xs text-slate-500 mt-2">단위: ${unit}${SD.live_date ? ' · * 장중 미확정 행 (수급은 장 마감 후 확정)' : ''}</p>`;
 }
 
 // ② 분산비율 차트
@@ -532,6 +695,10 @@ function renderCumChart() {
   const cols = SD.inv_cols;
   if (!cols || !cols.length) return;
   const d = SD.data;
+  const val = UNIT === 'val';
+  // 금액: 억원 / 수량: 만주
+  const key = col => val ? `누적금액_${col}` : `누적_${col}`, div = val ? 1e8 : 1e4, suf = val ? '억' : '만주';
+  document.getElementById('cumTitle').textContent = `투자주체별 누적순매수 (${val ? '억원' : '만주'})`;
   if (charts.cum) charts.cum.destroy();
   charts.cum = new Chart(document.getElementById('cumChart').getContext('2d'), {
     type: 'line',
@@ -539,12 +706,12 @@ function renderCumChart() {
       labels: d.map(r => r.date),
       datasets: cols.map((col, i) => ({
         label: col,
-        data: d.map(r => +((r[`누적_${col}`]||0)/1e8).toFixed(2)),
+        data: d.map(r => +((r[key(col)]||0)/div).toFixed(2)),
         borderColor: COLORS[i % COLORS.length],
         borderWidth: 1.5, pointRadius: 0, tension: 0.1,
       }))
     },
-    options: darkChartOpts(v => v+'억')
+    options: darkChartOpts(v => v.toLocaleString()+suf)
   });
 }
 
@@ -579,19 +746,16 @@ function renderDailyTable(page) {
   curPage = page;
   const slice = data.slice((page-1)*PAGE, page*PAGE);
   document.getElementById('totalRows').textContent = `총 ${data.length.toLocaleString()}거래일`;
+  syncUnitButtons();
+  const unit = UNIT === 'val' ? '원' : '주';
   let h = '<table><thead><tr><th style="text-align:left">날짜</th><th>종가</th><th>등락률</th><th>거래량</th>';
-  cols.forEach(c => h += `<th>${c}</th>`);
+  cols.forEach(c => h += `<th>${c}(${unit})</th>`);
   h += '</tr></thead><tbody>';
   slice.forEach(d => {
     const chg = d['등락률']??0;
-    h += `<tr><td>${d.date}</td><td>${fN(d['종가'])}</td>
+    h += `<tr class="${isLive(d) ? 'live' : ''}"><td>${d.date}${isLive(d) ? ' *' : ''}</td><td>${fN(d['종가'])}</td>
       <td class="${chg>0?'pos':chg<0?'neg':''}">${chg>0?'+':''}${chg}%</td>
-      <td>${fN(d['거래량'])}</td>`;
-    cols.forEach(c => {
-      const v = d[c]||0;
-      h += `<td class="${v>0?'pos':v<0?'neg':''}">${fQ(v)}</td>`;
-    });
-    h += '</tr>';
+      <td>${fN(d['거래량'])}</td>${flowCells(d, cols)}</tr>`;
   });
   document.getElementById('dailyTable').innerHTML = h + '</tbody></table>';
 

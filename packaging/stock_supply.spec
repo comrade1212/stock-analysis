@@ -14,7 +14,7 @@ datas = [
 ]
 datas += collect_data_files("pykrx")          # pykrx 가 import 시 여는 폰트 파일 등
 
-hiddenimports = ["main"]
+hiddenimports = ["main", "krx_source"]
 hiddenimports += collect_submodules("uvicorn")  # uvicorn 은 loop/protocol 을 문자열로 동적 import
 hiddenimports += collect_submodules("pykrx")
 

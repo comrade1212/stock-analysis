@@ -12,6 +12,7 @@ on:
     paths:
       - main.py
       - local_app.py
+      - krx_source.py
       - requirements.txt
       - settings.example.ini
       - static/**
