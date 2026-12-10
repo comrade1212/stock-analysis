@@ -2,21 +2,66 @@
 
 FastAPI 기반 수급분석 서비스. Railway(`systemtrading-rest-production.up.railway.app`)에 배포.
 
+**KRX 로그인 불필요.** 시세·수급·종목검색을 모두 네이버 증권에서 받는다 (`naver_data.py`).
+
+---
+
+## 🔓 KRX 로그인 없이 수급 받기
+
+KRX 정보데이터시스템(data.krx.co.kr)은 회원 로그인 없이는 데이터를 주지 않고,
+pykrx 1.2.x 도 `KRX_ID` / `KRX_PW` 환경변수를 요구한다. 그래서 pykrx 의존성을 제거하고
+로그인이 필요 없는 네이버 증권 엔드포인트만 쓴다.
+
+| 데이터 | 출처 | 비고 |
+|---|---|---|
+| 수급 | `m.stock.naver.com/api/stock/{code}/trend` | 일별 순매수 **수량(주)**, 2005년~ |
+| 일봉 OHLCV | `fchart.stock.naver.com/siseJson.nhn` | 상장일~ |
+| 종목 검색 / 종목명 | `m.stock.naver.com` 자동완성·기본정보 | |
+
+### 수급 컬럼: 개인 · 외국인 · 기관 · 기타
+
+- 개인·외국인·기관은 네이버 값 그대로.
+- **기타 = −(개인 + 외국인 + 기관)**. 모든 투자주체의 순매수 수량 합은 0이므로 기타법인 + 기타외국인과 같다.
+- KRX 세부 기관 분류(금융투자·투신·연기금·사모 등)는 로그인 없이는 받을 수 없어 `기관` 하나로 묶인다.
+- 장 마감 후 18:00 KST 전에는 당일 수급을 잠정치로 보고 저장하지 않는다.
+
+### 기존 데이터 자동 변환
+
+예전 파일은 이어 붙이지 않고 **자동으로 전체 이력을 다시 받아** 4컬럼으로 바꾼다.
+
+| 기존 파일 | 문제 | 처리 |
+|---|---|---|
+| `기관`·`외국인` 2컬럼 (옛 네이버 frgn 스크래핑) | 개인·기타 없음 | 자동 전체 재수집 |
+| `기관계`·`금융투자`… 13컬럼 (옛 pykrx) | 그 행들은 **거래대금(원)** 이라 수량(주)과 단위가 섞임 | 자동 전체 재수집 |
+
+옛 `finance.naver.com/item/frgn.nhn` 페이지는 현재 `stock.naver.com` 으로 리다이렉트되어
+HTML 표 스크래핑이 동작하지 않는다. 기존 Naver 폴백도 사실상 죽어 있었다.
+
+```bash
+python update_db.py              # 전체 종목 누락일 채우기 (옛 형식은 자동 재수집)
+python update_db.py 005930       # 특정 종목
+python update_db.py --gap-only   # 내부 빈 날짜만
+python update_db.py --rebuild    # 수급 전체 이력 강제 재수집
+```
+
+서버에서는 `/api/admin/update-all?rebuild=true`, 또는 GitHub Actions 워크플로를 수동 실행할 때
+`rebuild` 를 체크하면 같은 동작을 한다.
+
 ---
 
 ## 💰 Railway 비용 구조와 월 $5 이내로 유지하는 방법
 
 Railway는 **컨테이너가 켜져 있는 시간만큼** RAM/CPU를 분 단위로 과금한다
-(약 RAM $10/GB·월, CPU $20/vCPU·월). 이 앱은 pandas + pykrx를 로드해서
-**상시 약 250~400MB RAM**을 점유하므로, 24시간 켜 두면 **RAM만으로 월 $2.5~4**가
-나가고, 여기에 KRX 호출이 매달리며 발생하던 CPU 사용까지 더하면 $5를 쉽게 넘는다.
+(약 RAM $10/GB·월, CPU $20/vCPU·월). 이 앱은 pandas를 로드해서 상시 수백 MB RAM을
+점유하므로, 24시간 켜 두면 RAM만으로 월 몇 달러가 나간다. (pykrx 제거로 import 부담과
+KRX 호출이 매달리며 쌓이던 CPU 사용은 없어졌다.)
 
 ### 적용된 최적화 (이 저장소)
 
 | 항목 | 변경 | 효과 |
 |---|---|---|
 | **앱 슬립** | `railway.json`에 `"sleepApplication": true` | 트래픽 없으면 컨테이너 중지 → **과금 0**. 요청 오면 수 초 내 자동 기동 |
-| **KRX 호출 타임아웃** | 모든 pykrx 호출에 5~15초 타임아웃 + 연속 실패 시 1시간 KRX 생략 | KRX가 해외 IP를 차단해 무한 대기하던 CPU 낭비 제거 |
+| **KRX/pykrx 제거** | 모든 데이터를 네이버에서 수집, 요청마다 타임아웃·재시도 | KRX 로그인·해외 IP 차단으로 매달리던 CPU 낭비 제거 |
 | **스레드풀 축소** | 8 → 4 워커 | CPU 스파이크(과금 피크) 완화 |
 | **cron을 GitHub Actions로** | `.github/workflows/supply-update.yml` | Railway에 별도 cron 서비스(추가 과금) 불필요 — GitHub Actions는 무료 |
 
@@ -50,11 +95,11 @@ Railway는 **컨테이너가 켜져 있는 시간만큼** RAM/CPU를 분 단위�
 ### 해결 (이 브랜치)
 
 - ✅ **GitHub Actions cron 추가**: 평일 18:40 KST에 `/api/admin/update-all` 호출
-- ✅ pykrx 호출 전부 타임아웃 + 실패 누적 시 자동으로 Naver 폴백 전환
+- ✅ (이후 변경) KRX/pykrx 제거, 네이버 모바일 API로 수급 수집 (위 "KRX 로그인 없이 수급 받기")
 - ✅ `read_html(StringIO(...))` 로 pandas 최신 버전 호환
 - ✅ 모든 날짜 계산 KST 고정
 - ✅ 업데이트를 **백그라운드 스레드**로 실행 — cron 연결이 끊겨도 끝까지 완료
-- ✅ OHLCV 갱신도 KRX 실패 시 Naver로 자동 대체
+- ✅ OHLCV 갱신도 Naver siseJson 사용
 - ✅ `/api/admin/status` 진단 엔드포인트 추가
 
 ### ⚠️ 실제로 확인된 실패 (2026-08-10 스케줄 실행)
@@ -115,7 +160,8 @@ GitHub Actions 탭에서 **"수급 데이터 일일 업데이트"** 워크플로
 
 ```
 main.py          FastAPI 서버 (검색/조회/다운로드/수급 업데이트 API + 정적 프런트)
-update_db.py     로컬 일괄 업데이트 스크립트
+naver_data.py    네이버 증권 데이터 소스 (수급·OHLCV·검색, 로그인 불필요)
+update_db.py     수급 갱신 로직 + 로컬 일괄 업데이트 CLI (서버도 같은 함수 사용)
 cron_trigger.py  외부 cron에서 update-all 을 호출하는 헬퍼 (Actions 워크플로가 동일 역할)
 railway.json     Railway 배포 설정 (앱 슬립 포함)
 render.yaml      Render 전용 설정 (Railway에서는 사용되지 않음)

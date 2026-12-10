@@ -35,7 +35,7 @@
 <!-- 헤더 -->
 <div class="px-6 py-4" style="background:linear-gradient(135deg,#1e3a5f 0%,#0f172a 100%);border-bottom:1px solid #334155;">
   <h1 class="text-2xl font-bold text-white">📊 한국 주식 수급분석</h1>
-  <p class="text-blue-300 text-sm mt-1">개인 · 외국인 · 기관계 · 투신 · 은행 · 보험 · 연기금 · 사모펀드 전체 수급 추적</p>
+  <p class="text-blue-300 text-sm mt-1">개인 · 외국인 · 기관 · 기타 수급 추적 (네이버 증권, KRX 로그인 불필요)</p>
 </div>
 
 <!-- 검색 -->
@@ -45,7 +45,7 @@
     <div id="searchDrop" class="absolute z-20 w-full rounded-xl shadow-2xl hidden max-h-72 overflow-y-auto mt-1"
          style="background:#1e293b;border:1px solid #334155;"></div>
   </div>
-  <p id="cacheNote" class="text-xs text-slate-500 mt-2 text-center">종목 목록 로딩 중...</p>
+  <p id="cacheNote" class="text-xs text-slate-500 mt-2 text-center">종목명 또는 코드로 검색 (네이버 증권)</p>
 </div>
 
 <!-- 로딩 -->
@@ -146,7 +146,7 @@
   <!-- ③ 누적수급 차트 -->
   <div id="tab-cumchart" class="hidden">
     <div class="card">
-      <h3 class="font-bold text-white text-lg mb-3">투자주체별 누적순매수 (억원)</h3>
+      <h3 class="font-bold text-white text-lg mb-3">투자주체별 누적순매수 (주)</h3>
       <canvas id="cumChart" height="70"></canvas>
     </div>
   </div>
@@ -180,16 +180,6 @@ let curPage = 1;
 const PAGE = 50;
 const COLORS = ['#f87171','#60a5fa','#34d399','#fbbf24','#a78bfa','#f472b6','#38bdf8','#fb923c','#4ade80','#e879f9','#facc15','#94a3b8'];
 
-// 캐시 상태
-async function pollCache() {
-  try {
-    const d = await (await fetch('/api/cache-status')).json();
-    const el = document.getElementById('cacheNote');
-    if (d.ready) el.textContent = `KOSPI/KOSDAQ 종목 ${d.count.toLocaleString()}개 로드 완료`;
-    else { el.textContent = `로딩 중... (${d.count}개)`; setTimeout(pollCache, 3000); }
-  } catch { setTimeout(pollCache, 5000); }
-}
-pollCache();
 
 // 검색
 const inp = document.getElementById('searchInput');
@@ -402,12 +392,12 @@ function renderCumChart() {
       labels: d.map(r => r.date),
       datasets: cols.map((col, i) => ({
         label: col,
-        data: d.map(r => +((r[`누적_${col}`]||0)/1e8).toFixed(2)),
+        data: d.map(r => r[`누적_${col}`]||0),
         borderColor: COLORS[i % COLORS.length],
         borderWidth: 1.5, pointRadius: 0, tension: 0.1,
       }))
     },
-    options: darkChartOpts(v => v+'억')
+    options: darkChartOpts(v => fQ(v))
   });
 }
 

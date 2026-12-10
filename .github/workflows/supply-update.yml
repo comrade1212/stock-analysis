@@ -14,6 +14,11 @@ on:
         description: "쉼표 구분 종목코드 (비우면 전체 종목)"
         required: false
         default: ""
+      rebuild:
+        description: "수급 전체 이력을 네이버에서 다시 받기 (옛 형식 파일은 체크 안 해도 자동 재수집)"
+        type: boolean
+        required: false
+        default: false
 
 # 이전 실행이 아직 돌고 있으면 겹쳐 실행하지 않는다 (서버가 409로 거부하므로)
 concurrency:
@@ -91,10 +96,11 @@ jobs:
         env:
           # 입력값을 셸에 직접 보간하지 않는다 (스크립트 인젝션 방지)
           TICKERS: ${{ inputs.tickers }}
+          REBUILD: ${{ inputs.rebuild }}
         run: |
-          url="$SERVICE_URL/api/admin/update-all"
+          url="$SERVICE_URL/api/admin/update-all?rebuild=${REBUILD:-false}"
           if [ -n "$TICKERS" ]; then
-            url="$url?tickers=$(jq -rn --arg t "$TICKERS" '$t|@uri')"
+            url="$url&tickers=$(jq -rn --arg t "$TICKERS" '$t|@uri')"
           fi
 
           out=$(mktemp); hdr=$(mktemp)
