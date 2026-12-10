@@ -141,7 +141,9 @@ def configure_env(cfg, args) -> dict:
         auto = False
     os.environ["AUTO_UPDATE"] = "1" if auto else "0"
     os.environ["AUTO_UPDATE_TIME"] = _get(cfg, "update", "auto_update_time") or "18:40"
-    os.environ["HISTORY_YEARS"] = _get(cfg, "update", "history_years") or "10"
+    # [update] history = all(상장 이후 전체, 기본) 또는 년 수.
+    # 이전 버전 템플릿의 history_years = 10 은 쓰지 않는다 (기본이 '전체'로 바뀜).
+    os.environ["HISTORY_YEARS"] = _get(cfg, "update", "history") or "all"
     # 화면의 [KRX 계정]에서 로그인 정보를 저장할 위치
     os.environ["SETTINGS_FILE"] = str(SETTINGS_FILE)
 
@@ -238,7 +240,9 @@ def main_entry() -> int:
     print(f" 주소        : {url}")
     print(f" 데이터 폴더 : {opts['data_dir']}")
     print(f" 수급 데이터 : {'KRX 12개 투자주체 (저장된 계정으로 로그인 중)' if opts['krx'] else 'KRX 계정 미설정 → 화면 상단 [KRX 계정]에서 로그인 (미로그인 시 Naver 기관·외국인)'}")
-    print(f" 저장 기간   : 최근 {opts['years']}년 (다운로드한 종목)")
+    yrs = str(opts["years"]).strip().lower()
+    period = "상장 이후 전체" if yrs in ("", "0", "all", "전체", "listing") or not yrs.isdigit() else f"최근 {yrs}년"
+    print(f" 저장 기간   : {period} (다운로드한 종목)")
     print(f" 자동 업데이트: {'평일 ' + opts['auto_time'] + ' 이후' if opts['auto'] else '끔'}")
     print(f" 설정 파일   : {SETTINGS_FILE}")
     print(" 종료        : 이 창을 닫거나 Ctrl+C")

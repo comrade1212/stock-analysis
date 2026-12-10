@@ -1,5 +1,7 @@
 """
-krx_source.py — KRX 정보데이터시스템 '투자자별 거래실적(개별종목) 일별추이 상세' 수집
+krx_source.py — KRX 정보데이터시스템 수집
+  - '투자자별 거래실적(개별종목) 일별추이 상세' (MDCSTAT02303): 투자주체별 순매수
+  - '개별종목 시세 추이' (MDCSTAT01701): 원주가·수정주가 시세 + 상장주식수 (액면분할 등 수정계수 계산용)
 
 - 투자주체 11개(금융투자·보험·투신·사모·은행·기타금융·연기금·기타법인·개인·외국인·기타외국인)
   + 기관계(기관 7개 합계) = 12개 컬럼
@@ -30,7 +32,12 @@ _FIELD_MAP = {
     "TRDVAL9": "개인", "TRDVAL10": "외국인", "TRDVAL11": "기타외국인",
 }
 MEASURES = {"volume": 1, "value": 2}          # 1: 거래량(주) / 2: 거래대금(원)
-MEASURE_LABEL = {"volume": "수량", "value": "금액"}
+MEASURE_LABEL = {"volume": "수량", "value": "금액", "price": "시세(원주가)", "price_adj": "시세(수정주가)"}
+
+# 개별종목 시세 응답 필드 (pykrx wrap.get_market_ohlcv_by_date 와 같은 필드)
+PRICE_FIELDS = {"TDD_OPNPRC": "시가", "TDD_HGPRC": "고가", "TDD_LWPRC": "저가", "TDD_CLSPRC": "종가",
+                "ACC_TRDVOL": "거래량", "LIST_SHRS": "상장주식수"}
+PRICE_COLS = list(PRICE_FIELDS.values())
 
 CHUNK_DAYS = 730            # KRX 1회 조회 최대 기간
 MIN_INTERVAL_SEC = 1.0      # 요청 간 최소 간격 (KRX 부하/차단 방지, pykrx 기본값과 동일)
@@ -218,10 +225,29 @@ def _to_int(series: pd.Series) -> pd.Series:
     return pd.to_numeric(s, errors="coerce").fillna(0).astype("int64")
 
 
-def empty_frame() -> pd.DataFrame:
+def empty_frame(cols: list[str] | None = None) -> pd.DataFrame:
     """빈 결과도 날짜 인덱스를 갖게 한다 (날짜 비교·병합이 그대로 동작하도록)"""
-    return pd.DataFrame({c: pd.Series(dtype="int64") for c in INVESTOR_COLS},
+    return pd.DataFrame({c: pd.Series(dtype="int64") for c in (cols or INVESTOR_COLS)},
                         index=pd.DatetimeIndex([], name="date"))
+
+
+def _cols_for(measure: str) -> list[str]:
+    return PRICE_COLS if measure.startswith("price") else INVESTOR_COLS
+
+
+def parse_price(rows: list) -> pd.DataFrame:
+    """KRX 개별종목 시세 output → 날짜 인덱스, PRICE_COLS 컬럼 (종가 0 인 행 제외)"""
+    if not rows:
+        return empty_frame(PRICE_COLS)
+    raw = pd.DataFrame(rows)
+    if "TRD_DD" not in raw.columns or "TDD_CLSPRC" not in raw.columns:
+        raise KrxError(f"KRX 시세 응답 형식이 바뀌었습니다: {list(raw.columns)[:6]}")
+    idx = pd.to_datetime(raw["TRD_DD"].astype(str).str.replace("/", "-"), errors="coerce")
+    out = pd.DataFrame({name: (_to_int(raw[k]).values if k in raw.columns else 0)
+                        for k, name in PRICE_FIELDS.items()}, index=idx)
+    out = out[out.index.notna() & (out["종가"] > 0)].sort_index()
+    out.index.name = "date"
+    return out[~out.index.duplicated(keep="last")]
 
 
 def parse_output(rows: list) -> pd.DataFrame:
@@ -247,14 +273,22 @@ def parse_output(rows: list) -> pd.DataFrame:
 # 조회
 # ─────────────────────────────────────────────
 def _fetch_once(isin: str, start: date, end: date, measure: str) -> pd.DataFrame:
+    """measure: volume / value (투자주체 순매수) · price (원주가 시세) / price_adj (수정주가 시세)"""
     from pykrx.website.krx.market.core import 투자자별_거래실적_개별종목_일별추이_상세 as Detail
+    from pykrx.website.krx.market.core import 개별종목시세 as Price
     with _lock:
         _throttle()
         try:
-            res = Detail().read(
-                strtDd=start.strftime("%Y%m%d"), endDd=end.strftime("%Y%m%d"),
-                isuCd=isin, inqTpCd=2, trdVolVal=MEASURES[measure], askBid=3, detailView=1,
-            )
+            if measure in MEASURES:
+                res = Detail().read(
+                    strtDd=start.strftime("%Y%m%d"), endDd=end.strftime("%Y%m%d"),
+                    isuCd=isin, inqTpCd=2, trdVolVal=MEASURES[measure], askBid=3, detailView=1,
+                )
+            else:
+                res = Price().read(
+                    isuCd=isin, strtDd=start.strftime("%Y%m%d"), endDd=end.strftime("%Y%m%d"),
+                    adjStkPrc=2 if measure == "price_adj" else 1,
+                )
         except requests.RequestException as e:
             raise KrxError(f"KRX 접속 실패: {e}")
         except ValueError:
@@ -262,7 +296,7 @@ def _fetch_once(isin: str, start: date, end: date, measure: str) -> pd.DataFrame
             raise KrxError("KRX 응답을 해석할 수 없습니다 (로그인 만료 또는 접속 차단)")
     if not isinstance(res, dict) or "output" not in res:
         raise KrxError(f"KRX 응답 형식 이상: {str(res)[:150]}")
-    return parse_output(res["output"])
+    return parse_price(res["output"]) if measure.startswith("price") else parse_output(res["output"])
 
 
 def fetch_range(ticker: str, start: date, end: date, measure: str,
@@ -310,7 +344,7 @@ def fetch_history(ticker: str, start: date, end: date, measure: str,
     """[start, end] 전체 조회 (상장 이전 구간에서 중단). 최신 구간부터 비어 있으면 빈 DataFrame."""
     frames = [df for _, _, df in iter_history(ticker, start, end, measure, isin) if not df.empty]
     if not frames:
-        return empty_frame()
+        return empty_frame(_cols_for(measure))
     out = pd.concat(frames).sort_index()
     out = out[~out.index.duplicated(keep="last")]
     return out[(out.index >= pd.Timestamp(start)) & (out.index <= pd.Timestamp(end))]

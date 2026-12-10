@@ -3,13 +3,15 @@ main.py — 한국 주식 수급분석 서버 (FastAPI)
 
 데이터
   {코드}_price.parquet   가격(OHLCV, Naver)                      — 조회한 종목
-  {코드}_inv.parquet     투자주체별 순매수 수량(주)                 — [전체 이력 다운로드] 한 종목
-  {코드}_invval.parquet  투자주체별 순매수 금액(원, KRX 로그인 시)  — 〃
+  {코드}_inv.parquet     투자주체별 순매수 수량(주, 원주식 기준) + 원종가  — 다운로드한 종목
+  {코드}_invval.parquet  투자주체별 순매수 금액(원, KRX 로그인 시)          — 〃
   - KRX 로그인 시: 12개 컬럼 (개인·외국인·기관계 + 기관 7개 세부 + 기타법인·기타외국인)
   - 미로그인 시  : Naver 2개 컬럼 (기관계·외국인, 수량)
+  - 원종가: 그날의 실제(수정 전) 종가. 수정계수 = 수정종가(Naver) / 원종가 로
+    액면분할·병합·무상증자 이전 수량을 현재 주식 기준으로 환산해 보여준다 (파일은 원값 유지).
 
 수집 규칙
-  - 다운로드: 최근 HISTORY_YEARS(기본 10)년. KRX 는 2년 단위로 나눠 요청한다.
+  - 다운로드: 상장일(데이터가 있는 첫날)부터 전부 (HISTORY_YEARS=N 이면 최근 N년). KRX 는 2년 단위로 요청.
   - 증분 업데이트: 저장된 마지막 날 다음 날 ~ '확정일'만 받는다.
   - 확정일: AUTO_UPDATE_TIME(기본 18:40 KST) 이전에는 전 거래일, 이후에는 당일.
     장중 데이터는 저장하지 않는다 (미확정 수치가 굳어지는 것 방지). 화면에는 장중 가격만 '미확정'으로 표시.
@@ -57,12 +59,24 @@ STATIC_DIR = BASE_DIR / "static"
 LOCAL_MODE = os.environ.get("LOCAL_MODE") == "1"
 AUTO_UPDATE = os.environ.get("AUTO_UPDATE", "1") != "0"
 AUTO_UPDATE_TIME = os.environ.get("AUTO_UPDATE_TIME", "18:40")  # KST, 평일
-try:
-    HISTORY_YEARS = max(1, min(30, int(os.environ.get("HISTORY_YEARS") or 10)))
-except ValueError:
-    HISTORY_YEARS = 10
+
+
+def _parse_history_years(v: str | None) -> int:
+    """0 = 상장 이후 전체 (기본). 숫자면 최근 N년 (1~40)."""
+    v = (v or "").strip().lower()
+    if v in ("", "0", "all", "전체", "listing"):
+        return 0
+    try:
+        return max(1, min(40, int(v)))
+    except ValueError:
+        return 0
+
+
+HISTORY_YEARS = _parse_history_years(os.environ.get("HISTORY_YEARS"))
+HISTORY_ALL_START = date(1990, 1, 1)   # 전체 이력 요청 시작일 (실제로는 상장일/데이터 시작일에서 멈춘다)
 SETTINGS_FILE = Path(os.environ["SETTINGS_FILE"]) if os.environ.get("SETTINGS_FILE") else None
 LOCAL_STATE_FILE = DATA_DIR / "local_state.json"
+SUPPLY_META_FILE = DATA_DIR / "supply_meta.json"   # 종목별 다운로드 범위 기록
 TICKER_CACHE_FILE = DATA_DIR / "ticker_cache.json"
 
 # pykrx 는 import 시점에 KRX_ID/KRX_PW 로 로그인한다(네트워크 대기).
@@ -81,6 +95,9 @@ KRX_SEARCH_URL = "http://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
 INSTITUTION_COLS = krx.INSTITUTION_COLS        # 기관계 구성 7개
 INV_ORDER = krx.INVESTOR_COLS                  # KRX 12개 컬럼 순서
 NAVER_COLS = ["기관계", "외국인"]
+RAW_CLOSE = "원종가"      # 수급 파일에 함께 저장하는 수정 전 종가 (수정계수 계산용)
+RAW_VOL = "원거래량"      # 수정 전 거래량 (KRX/Naver 수급과 같은 기준)
+AUX_COLS = (RAW_CLOSE, RAW_VOL)
 
 # 서버(Railway 등)는 UTC로 돌므로 날짜 계산은 반드시 KST 기준으로 한다.
 KST = timezone(timedelta(hours=9))
@@ -114,8 +131,14 @@ def confirmed_date(now: datetime | None = None) -> date:
 
 
 def history_start(end: date | None = None) -> date:
+    if HISTORY_YEARS == 0:
+        return HISTORY_ALL_START
     end = end or confirmed_date()
     return (pd.Timestamp(end) - pd.DateOffset(years=HISTORY_YEARS) + pd.Timedelta(days=1)).date()
+
+
+def history_label() -> str:
+    return "상장 이후 전체" if HISTORY_YEARS == 0 else f"최근 {HISTORY_YEARS}년"
 
 
 # ─────────────────────────────────────────────
@@ -375,6 +398,85 @@ def _split_confirmed(df: pd.DataFrame, cutoff: date) -> tuple[pd.DataFrame, pd.D
 
 
 # ─────────────────────────────────────────────
+# 종목별 다운로드 기록 (상장일부터 받았는지)
+# ─────────────────────────────────────────────
+_meta_lock = threading.Lock()
+
+
+def _read_supply_meta() -> dict:
+    try:
+        return json.loads(SUPPLY_META_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def supply_meta(ticker: str) -> dict:
+    return _read_supply_meta().get(ticker, {})
+
+
+def set_supply_meta(ticker: str, **values):
+    with _meta_lock:
+        meta = _read_supply_meta()
+        meta.setdefault(ticker, {}).update(values)
+        tmp = SUPPLY_META_FILE.with_name(SUPPLY_META_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, SUPPLY_META_FILE)
+
+
+def upgrade_reason(ticker: str, df_inv: pd.DataFrame | None = None) -> str | None:
+    """저장된 종목을 다시 받아야 하는 이유 (없으면 None).
+    - 이전 버전에서 최근 N년만 받은 종목 → 상장일부터
+    - 원종가(수정계수용)가 없는 파일 → 액면분할 등 환산 불가
+    - Naver 2개 주체 종목인데 KRX 로그인 상태 → 12개 주체"""
+    df_inv = load_inv(ticker) if df_inv is None else df_inv
+    if df_inv.empty:
+        return None
+    if inv_source(df_inv) == "naver" and krx.is_logged_in():
+        return "KRX 12개 주체로 전환"
+    if HISTORY_YEARS == 0 and supply_meta(ticker).get("history") != "all":
+        return "상장일 이후 전체 이력 보충"
+    if RAW_CLOSE not in df_inv.columns:
+        return "액면분할 등 수정계수(원종가) 보충"
+    return None
+
+
+# ─────────────────────────────────────────────
+# 수정주가 환산 (액면분할·병합·무상증자 등)
+# ─────────────────────────────────────────────
+def adjust_factors(adj_close: pd.Series, raw_close: pd.Series) -> tuple[pd.Series, list[dict]]:
+    """수정계수 f = 수정종가 / 원종가 를 구간별 상수로 정리한다.
+    과거 수량 × (1/f) = 현재 주식 기준 수량 (예: 50:1 분할 이전 f = 0.02 → 1주가 50주).
+    반환: (adj_close 인덱스에 맞춘 f, 이벤트 목록[{date, ratio}])"""
+    idx = adj_close.index
+    both = pd.concat([adj_close.rename("a"), raw_close.rename("r")], axis=1, join="inner").dropna()
+    both = both[(both["a"] > 0) & (both["r"] > 0)]
+    if both.empty:
+        return pd.Series(1.0, index=idx), []
+    lr = np.log(both["a"] / both["r"])
+    # 하루짜리 이상치(자료 오류)에 흔들리지 않도록 3일 중앙값으로 경계를 찾는다
+    smooth = lr.rolling(3, center=True, min_periods=1).median()
+    # 허용 오차: 0.3% + 양쪽 가격의 원 단위 반올림 오차
+    tol = 0.003 + 0.6 / both["a"] + 0.6 / both["r"]
+    jump = smooth.diff().abs() > tol
+    seg = jump.cumsum()
+    f_seg = np.exp(lr.groupby(seg).median())
+    # 최신 구간 기준 오차 범위 안이면 정확히 1 (수정 없음)
+    seg_tol = tol.groupby(seg).median()
+    f_seg = f_seg.where((f_seg - 1).abs() > seg_tol, 1.0)
+    f = seg.map(f_seg)
+    events = []
+    starts = seg[jump].index
+    for d in starts:
+        k = seg.loc[d]
+        old, new = float(f_seg.loc[k - 1]), float(f_seg.loc[k])
+        if old <= 0 or abs(np.log(new / old)) < 1e-9:
+            continue
+        events.append({"date": str(d.date()), "ratio": round(new / old, 4)})
+    f = f.reindex(idx.union(f.index)).ffill().bfill().reindex(idx)
+    return f.fillna(1.0), events
+
+
+# ─────────────────────────────────────────────
 # 가격 (Naver siseJson)
 # ─────────────────────────────────────────────
 def fetch_ohlcv_naver(ticker: str, start: date, end: date) -> pd.DataFrame:
@@ -401,11 +503,18 @@ def fetch_ohlcv_naver(ticker: str, start: date, end: date) -> pd.DataFrame:
 
 def fetch_ohlcv_full_naver(ticker: str) -> pd.DataFrame:
     """상장일~현재 전체 (이전 버전 호환용)"""
-    return fetch_ohlcv_naver(ticker, date(1990, 1, 1), now_kst().date())
+    return fetch_ohlcv_naver(ticker, HISTORY_ALL_START, now_kst().date())
+
+
+# Naver 가격은 수정주가다. 액면분할 등이 생기면 과거 가격이 통째로 바뀌므로
+# 저장된 마지막 날 종가가 새로 받은 값과 이만큼 이상 다르면 전체를 다시 받는다.
+PRICE_REBASE_TOL = 0.005
+price_rebased: dict[str, str] = {}     # 종목 → 재조정 감지 시각 (화면 안내용)
 
 
 def update_price(ticker: str, cutoff: date, df: pd.DataFrame | None = None):
-    """저장된 가격의 다음 날부터 오늘까지 받아 확정분(≤cutoff)만 저장.
+    """저장된 마지막 날부터 오늘까지 받아(하루 겹침) 확정분(≤cutoff)만 저장.
+    겹친 날 종가가 달라졌으면(액면분할 등으로 과거 수정주가 변경) 전체 가격을 다시 받는다.
     반환: (가격, 추가 행 수, 미확정 행(장중), 오류 메시지)"""
     if df is None:
         df = load_price(ticker)
@@ -416,11 +525,27 @@ def update_price(ticker: str, cutoff: date, df: pd.DataFrame | None = None):
         ld = last_date(df)
         if ld >= today:
             return df, 0, pd.DataFrame(), None
-        start = ld + timedelta(days=1)
+        start = ld
     try:
         new = fetch_ohlcv_naver(ticker, start, today)
     except Exception as e:
         return df, 0, pd.DataFrame(), f"Naver 가격 조회 실패: {e}"
+    if not df.empty and not new.empty and df.index.max() in new.index:
+        old_c = float(df["종가"].iloc[-1])
+        new_c = float(new.loc[df.index.max(), "종가"])
+        if old_c > 0 and abs(new_c / old_c - 1) > PRICE_REBASE_TOL:
+            try:
+                full = fetch_ohlcv_naver(ticker, min(df.index.min().date(), start), today)
+            except Exception as e:
+                return df, 0, pd.DataFrame(), f"Naver 가격 재조정 조회 실패: {e}"
+            if not full.empty:
+                conf, live = _split_confirmed(full, cutoff)
+                added = int((conf.index > df.index.max()).sum())
+                save_price(ticker, conf)
+                price_rebased[ticker] = now_kst().isoformat(timespec="seconds")
+                print(f"[{ticker}] 수정주가 변경 감지 ({df.index.max().date()} 종가 "
+                      f"{old_c:,.0f} → {new_c:,.0f}) → 가격 전체 재수신")
+                return conf, added, live, None
     conf, live = _split_confirmed(new, cutoff)
     added = 0
     if not df.empty and not conf.empty:
@@ -477,6 +602,10 @@ def _parse_frgn_page(html: str) -> pd.DataFrame:
         out["기관"] = pd.to_numeric(t["기관"], errors="coerce").fillna(0).astype("int64")
     if "외국인" in t.columns:
         out["외국인"] = pd.to_numeric(t["외국인"], errors="coerce").fillna(0).astype("int64")
+    # 그날 표시된 종가·거래량 (수정 전 값) → 수정계수 계산용
+    for src, dst in (("종가", RAW_CLOSE), ("거래량", RAW_VOL)):
+        if src in t.columns:
+            out[dst] = pd.to_numeric(t[src].astype(str).str.replace(",", ""), errors="coerce")
     return out
 
 
@@ -575,37 +704,78 @@ def naver_supply_range(ticker: str, start: date, end: date) -> pd.DataFrame:
 # ─────────────────────────────────────────────
 def krx_supply_history(ticker: str, start: date, end: date, emit=None,
                        pct: tuple[int, int] = (30, 97)) -> dict[str, pd.DataFrame]:
-    """[start, end] KRX 수급을 2년 단위로 받는다. 반환 {'volume': df, 'value': df}.
-    수량 실패는 예외, 금액 실패는 결과에서 빠진다 (다음 업데이트 때 다시 받음)."""
+    """[start, end] KRX 수급을 2년 단위로 받는다 (최신 → 과거, 상장 이전 구간에서 중단).
+    반환 {'volume': 수량 + 원종가, 'value': 금액}.
+    수량 실패는 예외. 금액·원종가 실패는 경고만 하고 빠진다."""
     emit = emit or (lambda *a, **k: None)
     isin = krx.get_isin(ticker, isin_hint(ticker))
-    n = krx.chunk_count(start, end)
     lo, hi = pct
     out: dict[str, pd.DataFrame] = {}
-    for mi, measure in enumerate(("volume", "value")):
+    # 진행률: 수량을 받은 뒤에는 실제 구간 수를 알 수 있다
+    n_total = [krx.chunk_count(start, end) * 3]
+    step = [0]
+
+    def tick():
+        step[0] += 1
+        return lo + (hi - lo) * min(step[0], n_total[0]) // max(1, n_total[0])
+
+    s0 = start
+    for measure in ("volume", "value", "price"):
         label = krx.MEASURE_LABEL[measure]
         frames = []
         try:
-            for ci, (cs, ce, df) in enumerate(krx.iter_history(ticker, start, end, measure, isin)):
-                if ci == 0 and df.empty:
+            for ci, (cs, ce, df) in enumerate(krx.iter_history(ticker, s0, end, measure, isin)):
+                if ci == 0 and df.empty and measure == "volume":
                     raise krx.KrxError(
                         f"최근 구간({cs} ~ {ce}) KRX 수급({label})이 비어 있습니다 "
                         "(거래정지·상장폐지 종목이거나 KRX 로그인 세션 문제 — [KRX 계정]에서 연결 테스트)")
-                step = mi * n + ci + 1
-                p = lo + (hi - lo) * min(step, 2 * n) // (2 * n)
+                p = tick()
                 if df.empty:
-                    emit(f"  {label} {cs} ~ {ce}: 자료 없음" + (" (상장 이전) → 중단" if cs > start else ""), p)
+                    emit(f"  {label} {cs} ~ {ce}: 자료 없음" + (" (상장·KRX 제공 이전) → 중단" if cs > s0 else ""), p)
                 else:
                     frames.append(df)
                     emit(f"  {label} {cs} ~ {ce}: {len(df):,}거래일", p)
         except krx.KrxError as e:
             if measure == "volume":
                 raise
-            emit(f"⚠️ 금액 수급 실패: {e} (다음 업데이트 때 다시 받습니다)")
+            what = "금액 수급" if measure == "value" else "원주가(수정계수용)"
+            emit(f"⚠️ {what} 실패: {e} (다시 다운로드하면 보충됩니다)")
             continue
-        df = _merge(pd.DataFrame(), pd.concat(frames))
-        out[measure] = df[(df.index >= pd.Timestamp(start)) & (df.index <= pd.Timestamp(end))]
+        df = _merge(pd.DataFrame(), pd.concat(frames)) if frames else krx.empty_frame(
+            krx.PRICE_COLS if measure == "price" else None)
+        df = df[(df.index >= pd.Timestamp(s0)) & (df.index <= pd.Timestamp(end))]
+        if measure == "volume":
+            out["volume"] = df
+            # 금액·원주가는 수량이 있는 첫날부터만 받는다
+            if not df.empty:
+                s0 = max(s0, df.index.min().date())
+                n_total[0] = step[0] + krx.chunk_count(s0, end) * 2
+        elif measure == "value":
+            if not df.empty:
+                out["value"] = df
+        else:
+            out["volume"] = attach_raw_close(out["volume"], df)
     return out
+
+
+def attach_raw_close(vol: pd.DataFrame, price: pd.DataFrame) -> pd.DataFrame:
+    """KRX 원주가 시세의 종가·거래량을 수량 파일의 원종가·원거래량 컬럼으로 붙인다"""
+    vol = vol.copy()
+    for src, dst in (("종가", RAW_CLOSE), ("거래량", RAW_VOL)):
+        raw = price[src] if not price.empty and src in price.columns else pd.Series(dtype="float64")
+        vol[dst] = raw.reindex(vol.index)
+    return vol
+
+
+def fetch_raw_close(ticker: str, start: date, end: date, isin: str | None) -> pd.DataFrame:
+    """증분용 KRX 원주가 시세 (실패해도 수급 저장은 계속)"""
+    try:
+        if (end - start).days >= krx.CHUNK_DAYS:
+            return krx.fetch_history(ticker, start, end, "price", isin)
+        return krx.fetch_range(ticker, start, end, "price", isin)
+    except krx.KrxError as e:
+        print(f"[{ticker}] KRX 원주가 조회 실패 (수정계수는 앞 값 유지): {e}")
+        return pd.DataFrame()
 
 
 def _expected_days(df_p: pd.DataFrame, start: date, end: date) -> pd.DatetimeIndex:
@@ -633,6 +803,8 @@ def _update_krx_measure(ticker: str, measure: str, cutoff: date, df_p: pd.DataFr
     else:
         new = krx.fetch_range(ticker, start, cutoff, measure, isin)
     new = new[(new.index >= pd.Timestamp(start)) & (new.index <= pd.Timestamp(cutoff))]
+    if not new.empty and measure == "volume" and RAW_CLOSE in df.columns:
+        new = attach_raw_close(new, fetch_raw_close(ticker, new.index.min().date(), cutoff, isin))
     if not new.empty:
         save(ticker, _merge(df, new))
     expected = _expected_days(df_p, start, cutoff)
@@ -677,7 +849,7 @@ def update_supply(ticker: str, cutoff: date, df_p: pd.DataFrame) -> tuple[str, i
 
     # Naver 2개 주체로 저장된 종목
     if ensure_krx():
-        # KRX 로그인 상태면 12개 주체로 전환: 10년 전체를 다시 받는다
+        # KRX 로그인 상태면 12개 주체로 전환: 전체 이력을 다시 받는다
         try:
             res = krx_supply_history(ticker, history_start(cutoff), cutoff)
         except krx.KrxError as e:
@@ -686,6 +858,7 @@ def update_supply(ticker: str, cutoff: date, df_p: pd.DataFrame) -> tuple[str, i
         save_inv(ticker, vol)
         if "value" in res:
             save_invval(ticker, res["value"])
+        _record_download(ticker, "krx")
         added = int((vol.index > pd.Timestamp(ld)).sum())
         return f"KRX 12개 주체로 전환: {len(vol):,}거래일 ({added}일 신규)", added, True
 
@@ -698,7 +871,7 @@ def update_supply(ticker: str, cutoff: date, df_p: pd.DataFrame) -> tuple[str, i
     except Exception as e:
         return f"Naver 수급 조회 실패: {e}", 0, False
     if not new.empty:
-        new = new[[c for c in df_inv.columns if c in new.columns]]
+        new = new[[c for c in new.columns if c in df_inv.columns or c in AUX_COLS]]
         save_inv(ticker, _merge(df_inv, new))
     complete = len(expected) == 0 or (not new.empty and new.index.max() >= expected.max())
     msg = f"{len(new)}일 추가 (Naver 기관·외국인)" if len(new) else "추가 없음 (Naver)"
@@ -736,8 +909,14 @@ def _sse(msg: str, pct: int = -1, done: bool = False) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _record_download(ticker: str, source: str):
+    set_supply_meta(ticker, history="all" if HISTORY_YEARS == 0 else HISTORY_YEARS,
+                    source=source, downloaded=now_kst().isoformat(timespec="seconds"))
+
+
 def run_full_download(ticker: str, emit) -> bool:
-    """10년 가격 + 수급 다운로드. emit(msg, pct=-1, done=False) 로 진행 상황을 알린다."""
+    """상장일(또는 최근 N년)부터 가격 + 수급 다운로드. emit(msg, pct=-1, done=False) 로 진행 상황을 알린다.
+    이미 받은 종목이면 전체를 다시 받아 교체한다 (기간 보충·수정계수·12개 주체 전환 겸용)."""
     lock = ticker_lock(ticker)
     if not lock.acquire(timeout=2):
         emit("⏳ 이 종목은 업데이트/다운로드가 진행 중입니다. 잠시 후 다시 시도하세요.", done=True)
@@ -745,10 +924,10 @@ def run_full_download(ticker: str, emit) -> bool:
     try:
         cutoff = confirmed_date()
         start = history_start(cutoff)
-        emit(f"📥 {ticker} 최근 {HISTORY_YEARS}년 ({start} ~ {cutoff}) 다운로드 시작", 2)
+        emit(f"📥 {ticker} {history_label()} 다운로드 시작 (확정일 {cutoff}까지)", 2)
 
-        # 1. 가격 (요청 1번)
-        emit("📥 가격(OHLCV) 다운로드 중 (Naver)...", 5)
+        # 1. 가격 (Naver 수정주가, 요청 1번) — 상장일을 여기서 알 수 있다
+        emit("📥 가격(OHLCV, 수정주가) 다운로드 중 (Naver)...", 5)
         try:
             new_p = fetch_ohlcv_naver(ticker, start, cutoff)
         except Exception as e:
@@ -757,36 +936,45 @@ def run_full_download(ticker: str, emit) -> bool:
         if new_p.empty:
             emit("❌ 가격 데이터가 없습니다 (종목코드 확인)", done=True)
             return False
-        save_price(ticker, _merge(load_price(ticker), new_p))
-        emit(f"✅ 가격 {len(new_p):,}거래일 저장 ({new_p.index[0].date()} ~ {new_p.index[-1].date()})", 25)
+        # 수정주가는 액면분할 등이 생기면 과거 값이 바뀌므로 합치지 않고 통째로 교체
+        save_price(ticker, new_p)
+        price_rebased.pop(ticker, None)
+        first = new_p.index[0].date()
+        emit(f"✅ 가격 {len(new_p):,}거래일 저장 ({first} ~ {new_p.index[-1].date()})", 20)
+        s_start = max(start, first)
 
         # 2. 수급
         old_inv = load_inv(ticker)
         if ensure_krx():
-            emit("📥 KRX 투자자별 순매수 다운로드 (12개 주체 · 수량+금액, 2년 단위 · 요청 간 1초)...", 28)
+            emit("📥 KRX 투자자별 순매수 (12개 주체 · 수량+금액) + 원주가(수정계수용) 다운로드 "
+                 "— 2년 단위, 요청 간 1초...", 22)
             try:
-                res = krx_supply_history(ticker, start, cutoff, emit, (30, 97))
+                res = krx_supply_history(ticker, s_start, cutoff, emit, (24, 97))
             except krx.KrxError as e:
-                emit(f"❌ KRX 수급 실패: {e}", done=True)
+                emit(f"❌ KRX 수급 실패: {e}" + (" (기존 저장 데이터는 그대로 둠)" if not old_inv.empty else ""),
+                     done=True)
                 return False
             vol = res["volume"]
             save_inv(ticker, vol)
             if "value" in res:
                 save_invval(ticker, res["value"])
+            _record_download(ticker, "krx")
             kinds = "수량+금액" if "value" in res else "수량 (금액은 다음 업데이트 때)"
+            raw_ok = vol[RAW_CLOSE].notna().mean() if RAW_CLOSE in vol.columns and len(vol) else 0
             emit(f"✅ 수급 {len(vol):,}거래일 저장 ({vol.index[0].date()} ~ {vol.index[-1].date()}, "
-                 f"12개 주체, {kinds})", 98)
+                 f"12개 주체, {kinds}, 수정계수 {'O' if raw_ok > 0.99 else f'{raw_ok:.0%}'})", 98)
         elif is_krx_schema(old_inv):
             emit("⚠️ KRX 로그인이 되어 있지 않아 수급은 다시 받지 않았습니다 "
                  "(저장된 12개 주체 데이터 유지). 상단 [🔑 KRX 계정]에서 로그인하세요.", 98)
         else:
-            emit("📥 수급 다운로드 중 (Naver: 기관계·외국인 2개 주체 — KRX 로그인 시 12개 주체)...", 28)
-            df_n = naver_supply_history(ticker, start, cutoff, emit, (30, 97))
+            emit("📥 수급 다운로드 중 (Naver: 기관계·외국인 2개 주체 — KRX 로그인 시 12개 주체)...", 22)
+            df_n = naver_supply_history(ticker, s_start, cutoff, emit, (24, 97))
             if df_n.empty:
                 emit("⚠️ 수급 데이터를 받지 못했습니다 (가격만 저장됨)", done=True)
                 return False
             save_inv(ticker, df_n)
             invval_path(ticker).unlink(missing_ok=True)
+            _record_download(ticker, "naver")
             emit(f"✅ 수급 {len(df_n):,}거래일 저장 ({df_n.index[0].date()} ~ {df_n.index[-1].date()}, "
                  "Naver 기관계·외국인)", 98)
 
@@ -1109,6 +1297,7 @@ def download_status(ticker: str):
     p = load_price(ticker)
     i = load_inv(ticker)
     v = load_invval(ticker)
+    reason = upgrade_reason(ticker, i)
     return {
         "has_price": not p.empty,
         "price_rows": len(p),
@@ -1118,15 +1307,20 @@ def download_status(ticker: str):
         "inv_rows": len(i),
         "inv_start": str(i.index[0].date()) if not i.empty else None,
         "inv_end": str(i.index[-1].date()) if not i.empty else None,
-        "inv_cols": list(i.columns) if not i.empty else [],
+        "inv_cols": [c for c in i.columns if c not in AUX_COLS] if not i.empty else [],
         "source": inv_source(i),
         "has_value": not v.empty,
+        "has_raw_close": RAW_CLOSE in i.columns,
+        "history": supply_meta(ticker).get("history"),
+        "upgrade": reason,
+        # 로컬 모드: 조회 전에 자동으로 받을지 (미저장 종목 / 보충이 필요하고 가능한 종목)
+        "auto_download": LOCAL_MODE and (i.empty or bool(reason and (krx.is_logged_in() or inv_source(i) == "naver"))),
     }
 
 
 @app.get("/api/download/{ticker}")
 async def download_stock(ticker: str):
-    """SSE 스트리밍으로 10년 이력 다운로드. 브라우저를 닫아도 다운로드는 끝까지 진행된다."""
+    """SSE 스트리밍으로 전체 이력 다운로드. 브라우저를 닫아도 다운로드는 끝까지 진행된다."""
     ticker = norm_ticker(ticker)
     q: queue.Queue = queue.Queue()
 
@@ -1209,17 +1403,21 @@ def build_stock_payload(ticker: str) -> str:
     if df_price.empty:
         hint = f" ({notices[0]})" if notices else ""
         raise ValueError(f"종목 데이터 없음: {ticker}{hint}")
+    if price_rebased.pop(ticker, None):
+        notices.append("액면분할 등으로 과거 수정주가가 바뀌어 가격 이력을 다시 받았습니다")
 
     # ── 수급
     df_vol = load_inv(ticker)
     df_val = load_invval(ticker) if is_krx_schema(df_vol) else pd.DataFrame()
     saved = not df_vol.empty
+    # 서버 모드는 [다시 다운로드] 버튼으로만 받으므로 보충 안내를 하지 않는다
+    upgrade = upgrade_reason(ticker, df_vol) if saved and LOCAL_MODE else None
     if saved:
         source = inv_source(df_vol)
     else:
         df_vol, df_val, source = fetch_preview_supply(ticker, cutoff)
     inv_cols = [c for c in INV_ORDER if c in df_vol.columns]
-    inv_cols += [c for c in df_vol.columns if c not in inv_cols and c != "전체"
+    inv_cols += [c for c in df_vol.columns if c not in inv_cols and c != "전체" and c not in AUX_COLS
                  and pd.api.types.is_numeric_dtype(df_vol[c])]
 
     # ── 병합 (장중 미확정 가격 행은 화면 표시용으로만 붙인다)
@@ -1232,8 +1430,19 @@ def build_stock_payload(ticker: str) -> str:
 
     supply = {}
     has_value = False
+    adjusted, adj_events = False, []
     if inv_cols:
         df = df.join(df_vol[inv_cols], how="left")
+        # ── 액면분할·병합·무상증자 등: 과거 수량을 현재 주식 기준으로 환산 (금액은 그대로)
+        if RAW_CLOSE in df_vol.columns and df_vol[RAW_CLOSE].notna().any():
+            f, adj_events = adjust_factors(full["종가"], df_vol[RAW_CLOSE])
+            f = f.reindex(df.index).fillna(1.0)
+            for col in inv_cols:
+                df[col] = (df[col] / f).round()
+            if RAW_VOL in df_vol.columns:
+                rv = df_vol[RAW_VOL].reindex(df.index)
+                df["거래량"] = (rv / f).round().where(rv.notna(), df["거래량"])
+            adjusted = True
         for col in inv_cols:
             df[f"누적_{col}"] = df[col].fillna(0).cumsum()
         val_cols = [c for c in inv_cols if c in df_val.columns] if not df_val.empty else []
@@ -1247,7 +1456,7 @@ def build_stock_payload(ticker: str) -> str:
             df[f"분산비율_{col}"] = supply["dist_series"][col]
 
     df = df.replace([np.inf, -np.inf], 0).fillna(0)
-    # 정수 값 컬럼은 정수로 보낸다 (10년치 응답에서 '.0' 만 수 MB)
+    # 정수 값 컬럼은 정수로 보낸다 (긴 이력 응답에서 '.0' 만 수 MB)
     for col in df.columns:
         if col != "등락률" and not col.startswith("분산비율_"):
             df[col] = df[col].round().astype("int64")
@@ -1269,7 +1478,10 @@ def build_stock_payload(ticker: str) -> str:
         "unit": "주",
         "live_date": str(live.index.max().date()) if not live.empty else None,
         "confirmed_date": str(cutoff),
-        "history_years": HISTORY_YEARS,
+        "history_years": HISTORY_YEARS,     # 0 = 상장 이후 전체
+        "adjusted": adjusted,               # 수정계수(액면분할 등) 적용 여부
+        "adj_events": adj_events,           # [{date, ratio}] ratio: 이전 1주 → 현재 ratio주
+        "upgrade": upgrade,                 # 다시 받아야 하는 이유 (없으면 null)
         "notices": notices,
         "table": None,
     }
@@ -1433,9 +1645,10 @@ def local_tickers():
             "price_end": _last_date_str(df_p),
             "inv_start": None if df_i.empty else str(df_i.index.min().date()),
             "inv_end": _last_date_str(df_i),
-            "inv_cols": len(df_i.columns),
+            "inv_cols": len([c for c in df_i.columns if c not in AUX_COLS]),
             "source": inv_source(df_i),
             "has_value": has_val,
+            "upgrade": upgrade_reason(t, df_i),
         })
     return out
 

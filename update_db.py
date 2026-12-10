@@ -4,7 +4,7 @@ update_db.py — 저장된 종목 수급 일괄 업데이트 (명령줄)
 사용법:
     python update_db.py                     # 저장된 전체 종목: 마지막 저장일 다음 날 ~ 확정일
     python update_db.py 005930 000660       # 지정 종목만
-    python update_db.py --download 005930   # 최근 10년 이력 다운로드 (가격 + 수급)
+    python update_db.py --download 005930   # 상장일부터 전체 이력 다운로드 (가격 + 수급)
 
 - 앱(main.py)과 같은 코드로 동작한다 (저장 형식·컬럼·확정일 규칙 동일).
 - KRX 12개 투자주체를 받으려면 KRX_ID / KRX_PW 환경변수를 설정한다.
