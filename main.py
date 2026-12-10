@@ -36,6 +36,7 @@ import urllib.request
 import urllib.parse
 import json
 import re
+import unicodedata
 import os
 import math
 import sys
@@ -245,8 +246,106 @@ def build_cache():
             print(f"[Cache] 저장된 종목 목록 읽기 실패: {e}")
 
     ticker_cache = result
+    _build_search_index()
     cache_ready = True
     print(f"[Cache] 종목 {len(ticker_cache)}개 로드 완료")
+
+
+_cache_building = threading.Lock()
+_cache_retry = {"ts": 0.0}
+
+
+def rebuild_cache_if_empty(force: bool = False):
+    """처음 켤 때 KRX 가 종목 목록을 안 줬으면(로그인 필요 등) 다시 받는다 (로그인 직후 또는 5분 간격)"""
+    if ticker_cache or (not force and time.time() - _cache_retry["ts"] < 300):
+        return
+    if not _cache_building.acquire(blocking=False):
+        return
+    _cache_retry["ts"] = time.time()
+    def job():
+        try:
+            build_cache()
+        finally:
+            _cache_building.release()
+    threading.Thread(target=job, daemon=True).start()
+
+
+# ─────────────────────────────────────────────
+# 종목명 검색 (대소문자·공백 무시, 영문 약자 한글 읽기, 초성)
+# ─────────────────────────────────────────────
+_LATIN_KO = {"a": "에이", "b": "비", "c": "씨", "d": "디", "e": "이", "f": "에프", "g": "지", "h": "에이치",
+             "i": "아이", "j": "제이", "k": "케이", "l": "엘", "m": "엠", "n": "엔", "o": "오", "p": "피",
+             "q": "큐", "r": "알", "s": "에스", "t": "티", "u": "유", "v": "브이", "w": "더블유", "x": "엑스",
+             "y": "와이", "z": "제트"}
+_CHOSEONG = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+_search_index: list[tuple[str, str, str, str, str]] = []   # (코드, 이름, 정규화, 한글 읽기, 초성)
+
+
+def _norm_q(v: str) -> str:
+    """NFC(Mac 자모 분리 입력 결합) → 전각 영문·숫자 반각 + 소문자 + 공백·기호 제거.
+    'ㅅ' 같은 호환 자모(초성 검색용)는 NFKC 가 다른 문자로 바꾸므로 그대로 둔다."""
+    v = unicodedata.normalize("NFC", v)
+    v = "".join(ch if "\u3131" <= ch <= "\u318e" else unicodedata.normalize("NFKC", ch) for ch in v).lower()
+    return re.sub(r"[\s\-_.&()·,]", "", v)
+
+
+def _ko_reading(v: str) -> str:
+    return "".join(_LATIN_KO.get(ch, ch) for ch in v)
+
+
+def _choseong(v: str) -> str:
+    out = []
+    for ch in v:
+        o = ord(ch)
+        if 0xAC00 <= o <= 0xD7A3:
+            out.append(_CHOSEONG[(o - 0xAC00) // 588])
+        elif ch.isalnum():
+            out.append(ch)
+    return "".join(out)
+
+
+def _build_search_index():
+    global _search_index
+    idx = []
+    for t, info in ticker_cache.items():
+        name = info.get("name") or ""
+        n = _norm_q(name)
+        idx.append((t, name, n, _ko_reading(n), _choseong(_ko_reading(n))))
+    _search_index = idx
+
+
+def search_names(q: str, limit: int = 15) -> list[dict]:
+    """점수: 코드/이름 일치 < 이름 시작 < 코드 시작 < 이름 포함 < 한글 읽기 포함 < 초성. 같은 점수는 짧은 이름 먼저."""
+    qn = _norm_q(q)
+    if not qn:
+        return []
+    if len(_search_index) != len(ticker_cache):
+        _build_search_index()
+    q_up = qn.upper()
+    qk = _ko_reading(qn)
+    mine = set(saved_tickers()) if LOCAL_MODE else set()
+    only_jamo = all("ㄱ" <= ch <= "ㅎ" for ch in qn)
+    hits = []
+    for t, name, n, k, cho in _search_index:
+        if t == q_up or n == qn or k == qk:
+            score = 0
+        elif n.startswith(qn) or k.startswith(qk):
+            score = 1
+        elif t.startswith(q_up):
+            score = 2
+        elif qn in n:
+            score = 3
+        elif qk in k:
+            score = 4
+        elif only_jamo and qn in cho:
+            score = 5
+        else:
+            continue
+        # 같은 점수면 내 PC 에 저장한 종목 → 짧은 이름 → 가나다
+        hits.append((score, t not in mine, len(name), name, t))
+    hits.sort()
+    return [{"ticker": t, "name": ticker_cache[t]["name"], "market": ticker_cache[t].get("market", ""),
+             "saved": t in mine} for *_, t in hits[:limit]]
 
 
 def isin_hint(ticker: str) -> str | None:
@@ -1115,18 +1214,13 @@ def cache_status():
 
 
 @app.get("/api/search")
-def search(q: str = Query(..., min_length=1)):
+def search(q: str = Query(..., min_length=1, max_length=50)):
     if ticker_cache:
-        q_up = q.upper()
-        q_lo = q.lower()
-        results = []
-        for ticker, info in ticker_cache.items():
-            if q_up in ticker or q_lo in info["name"].lower():
-                results.append({"ticker": ticker, "name": info["name"], "market": info["market"]})
-                if len(results) >= 15:
-                    break
+        results = search_names(q)
         if results:
             return results
+    else:
+        rebuild_cache_if_empty()
     try:
         return krx_search_by_code(q)
     except Exception as e:
@@ -1801,6 +1895,7 @@ def krx_login(req: KrxLoginReq, x_local_app: str | None = Header(None)):
                 note = " · settings.ini 에 저장됨 (다음 실행부터 자동 로그인)"
             except Exception as e:
                 note = f" · 저장 실패: {e}"
+    rebuild_cache_if_empty(force=True)
     # 로그인 전에 밀린 종목(KRX 대기)과 Naver 로 받은 종목(12개 주체 전환)을 바로 처리한다
     if saved_tickers() and _start_update(None, trigger="login"):
         note += " · 저장 종목 업데이트 시작"

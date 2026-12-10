@@ -93,7 +93,7 @@
 <!-- 검색 -->
 <div class="max-w-2xl mx-auto px-4 mt-6">
   <div class="relative">
-    <input id="searchInput" type="text" autocomplete="off" placeholder="종목코드 또는 종목명 (예: 005930, 삼성전자)" />
+    <input id="searchInput" type="text" autocomplete="off" placeholder="종목코드 · 종목명 · 초성 (예: 005930, sk하이닉스, ㅅㅅㅈㅈ)" />
     <div id="searchDrop" class="absolute z-20 w-full rounded-xl shadow-2xl hidden max-h-72 overflow-y-auto mt-1"
          style="background:#1e293b;border:1px solid #334155;"></div>
   </div>
@@ -280,7 +280,11 @@ async function pollCache() {
   try {
     const d = await (await fetch('/api/cache-status')).json();
     const el = document.getElementById('cacheNote');
-    if (d.ready && d.count === 0) el.textContent = '종목 목록을 불러오지 못했습니다 (KRX 응답 없음) · 6자리 종목코드로 바로 조회할 수 있습니다';
+    if (d.ready && d.count === 0) {
+      // KRX 로그인 후 서버가 목록을 다시 받으므로 계속 확인한다
+      el.textContent = '종목 목록을 불러오지 못했습니다 (KRX 응답 없음 · 로그인하면 다시 불러옴) · 6자리 종목코드로 바로 조회할 수 있습니다';
+      setTimeout(pollCache, 15000);
+    }
     else if (d.ready) el.textContent = `KOSPI/KOSDAQ 종목 ${d.count.toLocaleString()}개 로드 완료`;
     else { el.textContent = `로딩 중... (${d.count}개)`; setTimeout(pollCache, 3000); }
   } catch { setTimeout(pollCache, 5000); }
@@ -290,35 +294,57 @@ pollCache();
 // 검색
 const inp = document.getElementById('searchInput');
 const drop = document.getElementById('searchDrop');
-let timer;
+let timer, SEARCH_SEQ = 0;
 inp.addEventListener('input', () => {
   clearTimeout(timer);
   const q = inp.value.trim();
-  if (!q) { drop.classList.add('hidden'); return; }
-  timer = setTimeout(() => doSearch(q), 300);
+  if (!q) { SEARCH_SEQ++; drop.classList.add('hidden'); return; }
+  timer = setTimeout(() => doSearch(q), 200);
 });
 document.addEventListener('click', e => { if (!inp.contains(e.target) && !drop.contains(e.target)) drop.classList.add('hidden'); });
-// Enter: 6자리 코드면 바로 조회, 아니면 첫 검색 결과 선택
+// Enter: 6자리 코드면 바로 조회, 아니면 '지금 입력된 값'으로 다시 검색해 1순위 선택.
+// 한글 입력 중(마지막 글자 조합 중) Enter 는 조합이 끝난 뒤 처리한다.
+// (예전에는 조합 중 Enter 가 직전 검색 결과(예: 'sk')의 첫 종목을 열어 엉뚱한 종목이 떴다)
 inp.addEventListener('keydown', e => {
   if (e.key !== 'Enter') return;
-  const q = inp.value.trim().toUpperCase();
-  if (isCode(q)) { clearTimeout(timer); loadStock(q); return; }
-  const first = drop.querySelector('.drop-item[data-ticker]');
-  if (first) loadStock(first.dataset.ticker);
+  e.preventDefault();
+  if (e.isComposing || e.keyCode === 229) { setTimeout(pickBest, 30); return; }
+  pickBest();
 });
+async function pickBest() {
+  clearTimeout(timer);
+  const q = inp.value.trim();
+  if (!q) return;
+  const code = q.toUpperCase();
+  if (isCode(code)) { loadStock(code); return; }
+  const seq = ++SEARCH_SEQ;
+  const list = await fetchSearch(q);
+  if (seq !== SEARCH_SEQ) return;
+  if (list.length) loadStock(list[0].ticker);
+  else showDrop(q, list);
+}
 
 // 종목코드: 6자리 (숫자 또는 신규 영문 혼합 코드)
 const isCode = q => /^[0-9][0-9A-Z]{5}$/.test(q);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-async function doSearch(q) {
-  let list = [];
+async function fetchSearch(q) {
   try {
     const r = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
-    if (r.ok) { const j = await r.json(); if (Array.isArray(j)) list = j; }
+    if (r.ok) { const j = await r.json(); if (Array.isArray(j)) return j; }
   } catch {}
+  return [];
+}
+async function doSearch(q) {
+  const seq = ++SEARCH_SEQ;
+  const list = await fetchSearch(q);
+  // 늦게 도착한 이전 검색어 결과, 또는 그사이 종목을 연 경우는 버린다
+  if (seq !== SEARCH_SEQ || inp.value.trim() !== q) return;
+  showDrop(q, list);
+}
+function showDrop(q, list) {
   let html = list.map(x => `<div class="drop-item" data-ticker="${esc(x.ticker)}" onclick="loadStock('${esc(x.ticker)}')">
-        <span class="font-semibold text-white">${esc(x.name)}</span>
+        <span class="font-semibold text-white">${esc(x.name)}${x.saved ? ' <span class="text-xs" style="color:#6ee7b7">💾</span>' : ''}</span>
         <span class="text-slate-400 text-xs">${esc(x.ticker)} · ${esc(x.market)}</span>
        </div>`).join('');
   const code = q.toUpperCase();
@@ -328,7 +354,7 @@ async function doSearch(q) {
         <span class="text-slate-400 text-xs">종목 목록에 없어도 조회</span>
        </div>` + html;
   }
-  drop.innerHTML = html || '<div class="drop-item text-slate-400">검색 결과 없음 · 6자리 종목코드를 입력하면 바로 조회할 수 있습니다</div>';
+  drop.innerHTML = html || '<div class="drop-item text-slate-400">검색 결과 없음 · 6자리 종목코드를 입력하면 바로 조회할 수 있습니다 (종목 목록이 비어 있으면 KRX 로그인 후 다시 검색)</div>';
   drop.classList.remove('hidden');
 }
 
@@ -361,6 +387,7 @@ function autoDownload(ticker, st) {
 }
 
 async function loadStock(ticker, quiet = false) {
+  if (!quiet) { SEARCH_SEQ++; clearTimeout(timer); }   // 진행 중인 검색 결과가 드롭다운을 다시 열지 않게
   drop.classList.add('hidden');
   const seq = ++LOAD_SEQ;
   if (!quiet) {
